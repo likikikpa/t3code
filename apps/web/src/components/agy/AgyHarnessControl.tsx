@@ -1,0 +1,769 @@
+import { T, useGT, Var } from "gt-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CheckIcon,
+  FlameIcon,
+  GaugeIcon,
+  LayersIcon,
+  PlugZapIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  UsersIcon,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { cn } from "../../lib/utils";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { readPreparedConnection, usePreparedConnection } from "../../state/session";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
+import { Switch } from "../ui/switch";
+
+interface AgyQuotaBucket {
+  readonly label: string;
+  readonly pct: number | null;
+  readonly reset: string;
+}
+
+interface AgyQuotaGroup {
+  readonly label: string;
+  readonly buckets: ReadonlyArray<AgyQuotaBucket>;
+}
+
+interface AgyCooldownInfo {
+  readonly remaining_sec: number;
+  readonly reason: string;
+}
+
+interface AgyAccountRow {
+  readonly index: number;
+  readonly name: string;
+  readonly provider: "google" | "codex";
+  readonly email: string;
+  readonly tier: string;
+  readonly active_for: ReadonlyArray<string>;
+  readonly groups: ReadonlyArray<AgyQuotaGroup>;
+  readonly error: string;
+  readonly reason: string;
+  readonly cooldowns: Readonly<Record<string, AgyCooldownInfo>>;
+}
+
+interface AgySnapshot {
+  readonly strategy: string;
+  readonly auto_drain: boolean;
+  readonly cutoff_pct: number;
+  readonly active: {
+    readonly gemini: string | null;
+    readonly claude: string | null;
+    readonly gpt: string | null;
+  };
+  readonly active_profile?: string | null;
+  readonly order: {
+    readonly google: ReadonlyArray<string>;
+    readonly codex: ReadonlyArray<string>;
+  };
+  readonly accounts: {
+    readonly google: ReadonlyArray<AgyAccountRow>;
+    readonly codex: ReadonlyArray<AgyAccountRow>;
+  };
+  readonly installed?: boolean;
+  readonly agy_bin?: string;
+  readonly provider_registered?: boolean;
+  readonly provider_instance_id?: string;
+  readonly studio_synced?: boolean;
+}
+
+type AgyTab = "limits" | "accounts" | "drain";
+
+async function agyApiRequest<T>(
+  environmentId: ReturnType<typeof usePrimaryEnvironmentId>,
+  path: string,
+  options?: { readonly method?: "GET" | "POST"; readonly body?: unknown },
+): Promise<T> {
+  const prepared = environmentId !== null ? readPreparedConnection(environmentId) : null;
+  const baseUrl = prepared?.httpBaseUrl ? prepared.httpBaseUrl.replace(/\/+$/, "") : "";
+  const headers: Record<string, string> = {};
+  if (options?.body !== undefined) {
+    headers["content-type"] = "application/json";
+  }
+  if (prepared?.httpAuthorization?._tag === "Bearer") {
+    headers.authorization = `Bearer ${prepared.httpAuthorization.token}`;
+  } else if (prepared?.httpAuthorization?._tag === "Dpop") {
+    headers.authorization = `Bearer ${prepared.httpAuthorization.accessToken}`;
+  }
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: options?.method ?? "GET",
+    credentials: "include",
+    headers,
+    ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  });
+  const data = (await response.json().catch(() => ({}))) as T & { readonly error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+function pctBarColor(pct: number | null): string {
+  if (pct === null) return "bg-muted-foreground/40";
+  if (pct >= 50) return "bg-success";
+  if (pct >= 20) return "bg-warning";
+  return "bg-destructive";
+}
+
+function pctTextColor(pct: number | null): string {
+  if (pct === null) return "text-muted-foreground";
+  if (pct >= 50) return "text-success";
+  if (pct >= 20) return "text-warning";
+  return "text-destructive";
+}
+
+function lowestAccountPct(row: AgyAccountRow | undefined): number | null {
+  if (!row) return null;
+  let best: number | null = null;
+  for (const group of row.groups) {
+    for (const bucket of group.buckets) {
+      if (typeof bucket.pct === "number") {
+        best = best === null ? bucket.pct : Math.min(best, bucket.pct);
+      }
+    }
+  }
+  return best;
+}
+
+export function AgyHarnessControl() {
+  const gt = useGT();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const preparedConnection = usePreparedConnection(primaryEnvironmentId);
+  const connectionReady = preparedConnection._tag === "Some";
+  const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState<AgyTab>("limits");
+  const [snapshot, setSnapshot] = useState<AgySnapshot | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [refreshingLimits, setRefreshingLimits] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [syncStudio, setSyncStudio] = useState(false);
+
+  const refreshLimits = async () => {
+    setRefreshingLimits(true);
+    setError(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/limits");
+      setSnapshot(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingLimits(false);
+    }
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial local agy-harness pool status from the backend once the environment connection is ready
+  useEffect(() => {
+    if (!connectionReady) return;
+    let cancelled = false;
+    void agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/status")
+      .then((data) => {
+        if (cancelled) return;
+        setSnapshot(data);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionReady, primaryEnvironmentId]);
+
+  const handleOpenDialog = () => {
+    setOpen(true);
+    void refreshLimits();
+  };
+
+  const handleSwitchAccount = async (
+    profile: string,
+    family: "all" | "gemini" | "claude" | "gpt",
+  ) => {
+    setBusyAction(`switch:${profile}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/switch", {
+        method: "POST",
+        body: { profile, family, studio: syncStudio },
+      });
+      setSnapshot(data);
+      setNotice(
+        data.studio_synced
+          ? gt`Active account switched to ${profile} (synced to Android Studio).`
+          : gt`Active account switched to ${profile}.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUpdateDrain = async (patch: {
+    readonly enabled?: boolean;
+    readonly cutoff?: number;
+    readonly provider?: "google" | "codex";
+    readonly order?: ReadonlyArray<string>;
+    readonly resetCooldowns?: boolean;
+  }) => {
+    setBusyAction("drain");
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/drain", {
+        method: "POST",
+        body: patch,
+      });
+      setSnapshot(data);
+      if (patch.resetCooldowns) {
+        setNotice(gt`Cleared all rate-limit cooldowns.`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleMoveInQueue = (provider: "google" | "codex", index: number, delta: -1 | 1) => {
+    if (!snapshot) return;
+    const list = [...snapshot.order[provider]];
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= list.length) return;
+    const [moved] = list.splice(index, 1);
+    if (!moved) return;
+    list.splice(nextIdx, 0, moved);
+    void handleUpdateDrain({ provider, order: list });
+  };
+
+  const handleEnsureProvider = async () => {
+    setBusyAction("ensure");
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(
+        primaryEnvironmentId,
+        "/api/agy/provider/ensure",
+        { method: "POST" },
+      );
+      setSnapshot(data);
+      setNotice(
+        gt`AGY Harness ACP provider enabled! Pick "AGY Harness" in the provider selector to use auto-drain in any thread.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const activeGoogleName = snapshot?.active.gemini ?? snapshot?.active_profile ?? null;
+  const activeGoogleRow = snapshot?.accounts.google.find((row) => row.name === activeGoogleName);
+  const activeLowestPct = lowestAccountPct(activeGoogleRow);
+
+  const tabs = [
+    { id: "limits", label: gt`Limits`, icon: GaugeIcon },
+    { id: "accounts", label: gt`Account Switcher`, icon: UsersIcon },
+    { id: "drain", label: gt`Step-by-Step Eating`, icon: LayersIcon },
+  ] as const;
+
+  const accountSections = [
+    { key: "google", title: gt`Google Accounts (Gemini + Claude)` },
+    { key: "codex", title: gt`ChatGPT / Codex Accounts` },
+  ] as const;
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={handleOpenDialog}
+        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent/60"
+        aria-label={gt`Open AGY Harness (Limits, Account Switcher & Step-by-Step Eating)`}
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span
+            className={cn(
+              "size-2 shrink-0 rounded-full",
+              snapshot === null
+                ? "bg-muted-foreground/50"
+                : snapshot.auto_drain
+                  ? "bg-success"
+                  : "bg-warning",
+            )}
+          />
+          <span className="font-semibold tracking-tight text-foreground">
+            <T>AGY</T>
+          </span>
+          <span className="truncate text-muted-foreground">
+            {activeGoogleName ?? (loading ? gt`loading…` : gt`pool`)}
+          </span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5">
+          {activeLowestPct !== null ? (
+            <span className={cn("font-mono text-2xs font-medium", pctTextColor(activeLowestPct))}>
+              {Math.round(activeLowestPct)}%
+            </span>
+          ) : null}
+          {snapshot?.auto_drain ? (
+            <FlameIcon className="size-3.5 text-success" aria-hidden="true" />
+          ) : (
+            <GaugeIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+          )}
+        </span>
+      </button>
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogPopup className="max-w-2xl">
+          <DialogHeader>
+            <div className="flex items-center justify-between gap-3 pr-6">
+              <div>
+                <DialogTitle>
+                  <span className="flex items-center gap-2">
+                    <FlameIcon className="size-4 text-success" />
+                    <span>
+                      <T>AGY Harness</T>
+                    </span>
+                    {snapshot ? (
+                      <Badge size="sm" variant={snapshot.auto_drain ? "default" : "secondary"}>
+                        {snapshot.auto_drain ? gt`Auto-Drain ON` : gt`Auto-Drain OFF`}
+                      </Badge>
+                    ) : null}
+                  </span>
+                </DialogTitle>
+                <DialogDescription>
+                  <T>
+                    Live quota limits, instant account switcher, and step-by-step account eating.
+                  </T>
+                </DialogDescription>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={refreshingLimits}
+                onClick={() => void refreshLimits()}
+              >
+                <RefreshCwIcon className={cn("size-3.5", refreshingLimits && "animate-spin")} />
+                <span>{refreshingLimits ? gt`Refreshing…` : gt`Refresh limits`}</span>
+              </Button>
+            </div>
+          </DialogHeader>
+
+          <DialogPanel>
+            <div className="space-y-4">
+              {snapshot && !snapshot.provider_registered ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success/10 p-3 text-xs">
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-foreground">
+                      <T>Connect AGY ACP Bridge to T3 Code</T>
+                    </div>
+                    <div className="text-muted-foreground">
+                      <T>
+                        Registers <code>agy acp-bridge</code> as a native provider so threads
+                        auto-rollover across accounts and support <code>/limits</code> &amp;{" "}
+                        <code>/account</code>.
+                      </T>
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    disabled={busyAction === "ensure"}
+                    onClick={() => void handleEnsureProvider()}
+                  >
+                    <PlugZapIcon className="size-3.5" />
+                    <span>{busyAction === "ensure" ? gt`Enabling…` : gt`Enable AGY Provider`}</span>
+                  </Button>
+                </div>
+              ) : null}
+
+              {error ? (
+                <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  {error}
+                </div>
+              ) : null}
+              {notice ? (
+                <div className="rounded-md border border-success/40 bg-success/10 px-3 py-2 text-xs text-success">
+                  {notice}
+                </div>
+              ) : null}
+
+              <div className="flex items-center gap-1 rounded-lg bg-muted/60 p-1">
+                {tabs.map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTab(id)}
+                    className={cn(
+                      "flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                      tab === id
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <Icon className="size-3.5" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {tab === "limits" ? (
+                <div className="space-y-4">
+                  {accountSections.map(({ key, title }) => {
+                    const rows = snapshot?.accounts[key] ?? [];
+                    if (rows.length === 0) return null;
+                    return (
+                      <div key={key} className="space-y-2">
+                        <div className="text-xs font-semibold text-muted-foreground">{title}</div>
+                        <div className="space-y-2">
+                          {rows.map((row) => {
+                            const cooldownEntries = Object.entries(row.cooldowns);
+                            return (
+                              <div
+                                key={`${key}:${row.name}`}
+                                className="rounded-lg border border-border/70 bg-card/50 p-3"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <span className="font-mono text-xs text-muted-foreground">
+                                      #{row.index}
+                                    </span>
+                                    <span className="text-sm font-medium text-foreground">
+                                      {row.name}
+                                    </span>
+                                    {row.email ? (
+                                      <span className="truncate text-xs text-muted-foreground">
+                                        {row.email}
+                                      </span>
+                                    ) : null}
+                                    {row.tier ? (
+                                      <Badge size="sm" variant="secondary">
+                                        {row.tier}
+                                      </Badge>
+                                    ) : null}
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    {row.active_for.map((fam) => (
+                                      <Badge key={fam} size="sm" variant="default">
+                                        <T>
+                                          ACTIVE:<Var>{fam.toUpperCase()}</Var>
+                                        </T>
+                                      </Badge>
+                                    ))}
+                                    {cooldownEntries.map(([fam, cd]) => (
+                                      <Badge key={fam} size="sm" variant="destructive">
+                                        <T>
+                                          COOLDOWN:<Var>{fam}</Var> (
+                                          <Var>{Math.max(1, Math.ceil(cd.remaining_sec / 60))}</Var>
+                                          m)
+                                        </T>
+                                      </Badge>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                {row.error ? (
+                                  <div className="mt-2 text-xs text-destructive">{row.error}</div>
+                                ) : row.groups.length === 0 ? (
+                                  <div className="mt-2 text-xs text-muted-foreground">
+                                    {refreshingLimits
+                                      ? gt`Fetching live quota…`
+                                      : gt`Click Refresh limits to load live quota bars.`}
+                                  </div>
+                                ) : (
+                                  <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+                                    {row.groups.map((group) => (
+                                      <div
+                                        key={group.label}
+                                        className="rounded-md bg-muted/40 p-2 text-xs"
+                                      >
+                                        <div className="mb-1.5 font-medium text-foreground">
+                                          {group.label}
+                                        </div>
+                                        <div className="space-y-1.5">
+                                          {group.buckets.map((bucket) => {
+                                            const pct = bucket.pct;
+                                            return (
+                                              <div key={`${group.label}:${bucket.label}`}>
+                                                <div className="mb-0.5 flex items-center justify-between gap-2 text-2xs">
+                                                  <span className="truncate text-muted-foreground">
+                                                    {bucket.label || group.label}
+                                                  </span>
+                                                  <span className="shrink-0 font-mono">
+                                                    <span className={pctTextColor(pct)}>
+                                                      {pct !== null ? `${Math.round(pct)}%` : "?"}
+                                                    </span>
+                                                    {bucket.reset ? (
+                                                      <span className="ml-1.5 text-muted-foreground">
+                                                        {bucket.reset}
+                                                      </span>
+                                                    ) : null}
+                                                  </span>
+                                                </div>
+                                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                                                  <div
+                                                    className={cn(
+                                                      "h-full rounded-full transition-all",
+                                                      pctBarColor(pct),
+                                                    )}
+                                                    style={{
+                                                      width: `${Math.max(0, Math.min(100, pct ?? 0))}%`,
+                                                    }}
+                                                  />
+                                                </div>
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {tab === "accounts" ? (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs">
+                    <span>
+                      <T>Also sync selected Google account token to Android Studio</T>
+                    </span>
+                    <Switch
+                      size="sm"
+                      checked={syncStudio}
+                      onCheckedChange={(checked) => setSyncStudio(Boolean(checked))}
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    {(snapshot?.accounts.google ?? []).map((row) => {
+                      const isActive = row.active_for.length > 0;
+                      const minPct = lowestAccountPct(row);
+                      return (
+                        <div
+                          key={row.name}
+                          className={cn(
+                            "flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3",
+                            isActive
+                              ? "border-success/50 bg-success/5"
+                              : "border-border/70 bg-card/50",
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-medium">{row.name}</span>
+                              {minPct !== null ? (
+                                <span
+                                  className={cn(
+                                    "font-mono text-xs font-medium",
+                                    pctTextColor(minPct),
+                                  )}
+                                >
+                                  <T>
+                                    <Var>{Math.round(minPct)}</Var>% min
+                                  </T>
+                                </span>
+                              ) : null}
+                              {isActive ? (
+                                <Badge size="sm" variant="default">
+                                  <T>Active</T>
+                                </Badge>
+                              ) : null}
+                            </div>
+                            <div className="truncate text-xs text-muted-foreground">
+                              {row.email || gt`Google Antigravity account`}
+                              {row.tier ? ` · ${row.tier}` : ""}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant={isActive ? "secondary" : "default"}
+                              disabled={busyAction !== null}
+                              onClick={() => void handleSwitchAccount(row.name, "all")}
+                            >
+                              {isActive ? <CheckIcon className="size-3.5" /> : null}
+                              <span>{isActive ? gt`Re-apply` : gt`Use account`}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {tab === "drain" && snapshot ? (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between rounded-lg border border-border/70 bg-card/60 p-3">
+                    <div>
+                      <div className="text-sm font-medium">
+                        <T>Step-by-step account eating (Auto-Drain)</T>
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        <T>
+                          Automatically rolls over to the next account in order when quota drops to
+                          the cutoff or hits 429, keeping your chat session intact.
+                        </T>
+                      </div>
+                    </div>
+                    <Switch
+                      checked={snapshot.auto_drain}
+                      disabled={busyAction !== null}
+                      onCheckedChange={(checked) =>
+                        void handleUpdateDrain({ enabled: Boolean(checked) })
+                      }
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/60 p-3 text-xs">
+                    <div>
+                      <div className="font-medium text-foreground">
+                        <T>Rollover cutoff threshold</T>
+                      </div>
+                      <div className="text-muted-foreground">
+                        <T>
+                          Switch to the next account once remaining quota is at or below this %.
+                        </T>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {[0, 5, 10, 15, 20].map((pct) => (
+                        <Button
+                          key={pct}
+                          size="sm"
+                          variant={snapshot.cutoff_pct === pct ? "default" : "outline"}
+                          disabled={busyAction !== null}
+                          onClick={() => void handleUpdateDrain({ cutoff: pct })}
+                        >
+                          {pct}%
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="text-xs font-semibold text-muted-foreground">
+                        <T>Google Eating Order (top → bottom)</T>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleUpdateDrain({ resetCooldowns: true })}
+                      >
+                        <RotateCcwIcon className="size-3.5" />
+                        <span>
+                          <T>Clear cooldowns</T>
+                        </span>
+                      </Button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {snapshot.order.google.map((name, idx) => {
+                        const row = snapshot.accounts.google.find((a) => a.name === name);
+                        const isActive = Boolean(row && row.active_for.length > 0);
+                        return (
+                          <div
+                            key={name}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="font-mono text-xs text-muted-foreground">
+                                #{idx + 1}
+                              </span>
+                              <span className="text-sm font-medium">{name}</span>
+                              {row?.email ? (
+                                <span className="truncate text-xs text-muted-foreground">
+                                  {row.email}
+                                </span>
+                              ) : null}
+                              {isActive ? (
+                                <Badge size="sm" variant="default">
+                                  <T>Eating now</T>
+                                </Badge>
+                              ) : null}
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={idx === 0 || busyAction !== null}
+                                onClick={() => handleMoveInQueue("google", idx, -1)}
+                                aria-label={gt`Move up`}
+                              >
+                                <ArrowUpIcon className="size-3.5" />
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={
+                                  idx === snapshot.order.google.length - 1 || busyAction !== null
+                                }
+                                onClick={() => handleMoveInQueue("google", idx, 1)}
+                                aria-label={gt`Move down`}
+                              >
+                                <ArrowDownIcon className="size-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </DialogPanel>
+
+          <DialogFooter>
+            <div className="flex w-full items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>
+                <T>
+                  In chat: <code>/limits</code> · <code>/account &lt;name&gt;</code> ·{" "}
+                  <code>/drain</code>
+                </T>
+              </span>
+              <div className="flex items-center gap-2">
+                {snapshot?.provider_registered ? (
+                  <Badge size="sm" variant="secondary">
+                    <T>AGY Provider Connected</T>
+                  </Badge>
+                ) : null}
+                <Button size="sm" variant="outline" onClick={() => setOpen(false)}>
+                  <T>Close</T>
+                </Button>
+              </div>
+            </div>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+    </>
+  );
+}
