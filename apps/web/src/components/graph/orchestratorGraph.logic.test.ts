@@ -659,4 +659,142 @@ describe("createInitialGraphPositions and stepForceLayout", () => {
     expect(filtered.nodes).toHaveLength(2);
     expect(filtered.edges).toHaveLength(1);
   });
+
+  it("removes non-working threads and subagents when activeOnly is true while keeping ancestors of active agents", () => {
+    const activeParentId = ThreadId.make("active-parent");
+    const idleParentWithRunningChildId = ThreadId.make("parent-with-running-child");
+    const idleStandaloneId = ThreadId.make("idle-standalone");
+    const completedDelegatedId = ThreadId.make("completed-delegated");
+    const activeDelegatedId = ThreadId.make("active-delegated");
+
+    const threads = [
+      makeShell({
+        id: activeParentId,
+        title: "Active Gemini Orchestrator",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+        },
+        runtime: {
+          status: "running",
+          activeRunId: RunId.make("run-1"),
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          providerName: "Antigravity",
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      }),
+      makeShell({
+        id: idleParentWithRunningChildId,
+        title: "Parent Waiting On Delegate",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.2-codex",
+        },
+      }),
+      makeShell({
+        id: activeDelegatedId,
+        title: "Running Claude Worker",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-6",
+        },
+        lineage: {
+          rootThreadId: idleParentWithRunningChildId,
+          parentThreadId: idleParentWithRunningChildId,
+          relationshipToParent: "subagent",
+        },
+        runtime: {
+          status: "running",
+          activeRunId: RunId.make("run-2"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          providerName: "Claude",
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      }),
+      makeShell({
+        id: completedDelegatedId,
+        title: "Completed Worker",
+        lineage: {
+          rootThreadId: idleParentWithRunningChildId,
+          parentThreadId: idleParentWithRunningChildId,
+          relationshipToParent: "subagent",
+        },
+      }),
+      makeShell({
+        id: idleStandaloneId,
+        title: "Idle Standalone Thread",
+      }),
+    ];
+
+    const nativeSubagents = [
+      {
+        id: "sub-running",
+        environmentId: ENV_LOCAL,
+        parentThreadId: activeParentId,
+        title: "Running Researcher",
+        role: "Running Researcher",
+        typeName: "research",
+        model: "flash",
+        status: "running",
+        promptPreview: "Still working",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        completedAt: null,
+        updatedAt: "2026-01-01T00:00:01.000Z",
+        source: "tool_call" as const,
+      },
+      {
+        id: "sub-completed",
+        environmentId: ENV_LOCAL,
+        parentThreadId: activeParentId,
+        title: "Finished Subagent",
+        role: "Finished Subagent",
+        typeName: "research",
+        model: "flash",
+        status: "completed",
+        promptPreview: "Already done",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        completedAt: "2026-01-01T00:00:01.000Z",
+        updatedAt: "2026-01-01T00:00:01.000Z",
+        source: "tool_call" as const,
+      },
+      {
+        id: "sub-cancelled",
+        environmentId: ENV_LOCAL,
+        parentThreadId: idleStandaloneId,
+        title: "Cancelled Subagent",
+        role: "Cancelled Subagent",
+        typeName: "research",
+        model: "flash",
+        status: "cancelled",
+        promptPreview: "Killed",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        completedAt: "2026-01-01T00:00:01.000Z",
+        updatedAt: "2026-01-01T00:00:01.000Z",
+        source: "tool_call" as const,
+      },
+    ];
+
+    const graph = buildOrchestratorGraph({
+      threads,
+      nativeSubagents,
+      filters: { activeOnly: true },
+    });
+
+    const titles = graph.nodes.map((n) => n.title).toSorted();
+    expect(titles).toEqual([
+      "Active Gemini Orchestrator",
+      "Parent Waiting On Delegate",
+      "Running Claude Worker",
+      "Running Researcher",
+    ]);
+    expect(graph.edges).toHaveLength(2);
+
+    const byTitle = new Map(graph.nodes.map((n) => [n.title, n]));
+    expect(byTitle.get("Active Gemini Orchestrator")?.companyBrand).toBe("gemini");
+    expect(byTitle.get("Running Researcher")?.companyBrand).toBe("gemini");
+    expect(byTitle.get("Parent Waiting On Delegate")?.companyBrand).toBe("openai");
+    expect(byTitle.get("Running Claude Worker")?.companyBrand).toBe("claude");
+  });
 });

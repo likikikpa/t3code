@@ -109,4 +109,78 @@ describe("extractGraphNativeSubagents", () => {
     expect(promoSubs[1]?.model).toBe("flash");
     expect(promoSubs[2]?.typeName).toBe("audio_sfx_designer");
   });
+
+  it("propagates active run_status, prefers the latest invocation per role, and marks killed subagents cancelled", () => {
+    const threadId = "voxel-thread";
+    const result = extractGraphNativeSubagents({
+      projectedRows: [],
+      toolRows: [
+        {
+          turn_item_id: "old-run-item",
+          thread_id: threadId,
+          run_id: "run-1",
+          run_status: "cancelled",
+          status: "completed",
+          updated_at: "2026-12-07T15:05:00.000Z",
+          payload_json: JSON.stringify({
+            title: "Running invoke_subagent",
+            input: {
+              Subagents: [{ Role: "Video Producer", TypeName: "video", Model: "inherit" }],
+            },
+          }),
+        },
+        {
+          turn_item_id: "active-run-item",
+          thread_id: threadId,
+          run_id: "run-2",
+          run_status: "running",
+          status: "completed",
+          updated_at: "2026-12-07T15:20:00.000Z",
+          payload_json: JSON.stringify({
+            title: "Running invoke_subagent",
+            input: {
+              Subagents: [{ Role: "Video Producer", TypeName: "video", Model: "flash" }],
+            },
+          }),
+        },
+        {
+          turn_item_id: "killed-run-item",
+          thread_id: "killed-thread",
+          run_id: "run-k",
+          run_status: "running",
+          status: "completed",
+          updated_at: "2026-12-07T15:21:00.000Z",
+          payload_json: JSON.stringify({
+            title: "Running invoke_subagent",
+            input: {
+              Subagents: [{ Role: "Stopped Helper", TypeName: "research", Model: "inherit" }],
+            },
+          }),
+        },
+        {
+          turn_item_id: "kill-all-item",
+          thread_id: "killed-thread",
+          run_id: "run-k",
+          run_status: "running",
+          status: "completed",
+          updated_at: "2026-12-07T15:22:00.000Z",
+          payload_json: JSON.stringify({
+            title: "Running manage_subagents",
+            input: { Action: "kill_all" },
+          }),
+        },
+      ],
+    });
+
+    const videoSub = result.find((entry) => entry.role === "Video Producer");
+    expect(videoSub).toMatchObject({
+      id: "active-run-item:subagent:0",
+      status: "running",
+      model: "flash",
+      completedAt: null,
+    });
+
+    const killedSub = result.find((entry) => entry.role === "Stopped Helper");
+    expect(killedSub?.status).toBe("cancelled");
+  });
 });

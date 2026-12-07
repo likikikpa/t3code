@@ -29,6 +29,8 @@ export type ModelFamilyId =
   | "claude"
   | "other";
 
+export type NodeCompanyBrand = "gemini" | "openai" | "claude" | "other";
+
 export interface GraphNativeSubagent {
   readonly id: string;
   readonly environmentId: EnvironmentId;
@@ -61,6 +63,7 @@ export interface OrchestratorGraphNode {
   readonly color: string;
   readonly glowColor: string;
   readonly family: ModelFamilyId;
+  readonly companyBrand: NodeCompanyBrand;
   readonly familyLabel: string;
   readonly parentId: string | null;
   readonly parentTitle: string | null;
@@ -91,6 +94,7 @@ export interface OrchestratorGraphEdge {
 export interface OrchestratorGraphFilters {
   readonly searchQuery?: string;
   readonly projectKey?: string | null;
+  readonly activeOnly?: boolean;
   readonly orchestratedOnly?: boolean;
   readonly includeForksAndSideChats?: boolean;
   readonly includeArchived?: boolean;
@@ -134,10 +138,20 @@ export interface NodeVisualPalette {
   readonly color: string;
   readonly glowColor: string;
   readonly family: ModelFamilyId;
+  readonly companyBrand: NodeCompanyBrand;
   readonly familyLabel: string;
 }
 
-const ACTIVE_RUN_STATUSES = new Set(["running", "starting", "preparing", "waiting"]);
+const ACTIVE_RUN_STATUSES = new Set([
+  "running",
+  "starting",
+  "preparing",
+  "waiting",
+  "inProgress",
+  "working",
+  "queued",
+  "active",
+]);
 
 export function resolveNodeVisualPalette(input: {
   readonly modelSlug: string;
@@ -154,6 +168,7 @@ export function resolveNodeVisualPalette(input: {
         color: "#e838f5",
         glowColor: "rgba(232, 56, 245, 0.58)",
         family: "gemini-neon",
+        companyBrand: "gemini",
         familyLabel: m(msg("Gemini Neon / Pro")),
       };
     }
@@ -162,6 +177,7 @@ export function resolveNodeVisualPalette(input: {
         color: "#c084fc",
         glowColor: "rgba(192, 132, 252, 0.56)",
         family: "gemini-neon",
+        companyBrand: "gemini",
         familyLabel: m(msg("Gemini Neon / Pro")),
       };
     }
@@ -170,6 +186,7 @@ export function resolveNodeVisualPalette(input: {
         color: "#38bdf8",
         glowColor: "rgba(56, 189, 248, 0.56)",
         family: "gemini-hydrogen",
+        companyBrand: "gemini",
         familyLabel: m(msg("Gemini Hydrogen / Flash")),
       };
     }
@@ -177,6 +194,7 @@ export function resolveNodeVisualPalette(input: {
       color: "#818cf8",
       glowColor: "rgba(129, 140, 248, 0.54)",
       family: "gemini-other",
+      companyBrand: "gemini",
       familyLabel: m(msg("Gemini / AGY")),
     };
   }
@@ -186,6 +204,7 @@ export function resolveNodeVisualPalette(input: {
       color: "#f59e0b",
       glowColor: "rgba(245, 158, 11, 0.55)",
       family: "claude",
+      companyBrand: "claude",
       familyLabel: m(msg("Claude")),
     };
   }
@@ -195,6 +214,7 @@ export function resolveNodeVisualPalette(input: {
       color: "#22c55e",
       glowColor: "rgba(34, 197, 94, 0.55)",
       family: "openai",
+      companyBrand: "openai",
       familyLabel: m(msg("GPT / Codex")),
     };
   }
@@ -204,6 +224,7 @@ export function resolveNodeVisualPalette(input: {
       color: "#f59e0b",
       glowColor: "rgba(245, 158, 11, 0.55)",
       family: "claude",
+      companyBrand: "claude",
       familyLabel: m(msg("Claude")),
     };
   }
@@ -213,6 +234,7 @@ export function resolveNodeVisualPalette(input: {
       color: "#22c55e",
       glowColor: "rgba(34, 197, 94, 0.55)",
       family: "openai",
+      companyBrand: "openai",
       familyLabel: m(msg("GPT / Codex")),
     };
   }
@@ -223,6 +245,7 @@ export function resolveNodeVisualPalette(input: {
         color: "#38bdf8",
         glowColor: "rgba(56, 189, 248, 0.56)",
         family: "gemini-hydrogen",
+        companyBrand: "gemini",
         familyLabel: m(msg("Gemini Hydrogen / Flash")),
       };
     }
@@ -231,6 +254,7 @@ export function resolveNodeVisualPalette(input: {
         color: "#e838f5",
         glowColor: "rgba(232, 56, 245, 0.56)",
         family: "gemini-neon",
+        companyBrand: "gemini",
         familyLabel: m(msg("Gemini Neon / Pro")),
       };
     }
@@ -238,6 +262,7 @@ export function resolveNodeVisualPalette(input: {
       color: "#818cf8",
       glowColor: "rgba(129, 140, 248, 0.54)",
       family: "gemini-other",
+      companyBrand: "gemini",
       familyLabel: m(msg("Gemini / AGY")),
     };
   }
@@ -247,6 +272,7 @@ export function resolveNodeVisualPalette(input: {
       color: "#fb7185",
       glowColor: "rgba(251, 113, 133, 0.52)",
       family: "other",
+      companyBrand: "other",
       familyLabel: m(msg("Other")),
     };
   }
@@ -255,6 +281,7 @@ export function resolveNodeVisualPalette(input: {
     color: "#2dd4bf",
     glowColor: "rgba(45, 212, 191, 0.52)",
     family: "other",
+    companyBrand: "other",
     familyLabel: m(msg("Other")),
   };
 }
@@ -357,9 +384,9 @@ export function computeNodeRadius(input: {
 }): number {
   if (input.childCount > 0) {
     return Math.min(
-      30,
+      34,
       Math.round(
-        (13 + Math.sqrt(Math.max(1, input.descendantCount)) * 4 + input.childCount * 0.9) * 10,
+        (17 + Math.sqrt(Math.max(1, input.descendantCount)) * 4 + input.childCount * 0.9) * 10,
       ) / 10,
     );
   }
@@ -369,9 +396,9 @@ export function computeNodeRadius(input: {
     input.edgeKindFromParent === "workflow" ||
     input.edgeKindFromParent === "sideChat"
   ) {
-    return 6.5;
+    return 12;
   }
-  return 9.5;
+  return 15;
 }
 
 function countDescendants(
@@ -455,6 +482,7 @@ export function buildOrchestratorGraph(input: {
   const filters = input.filters ?? {};
   const includeArchived = filters.includeArchived ?? false;
   const includeForksAndSideChats = filters.includeForksAndSideChats ?? true;
+  const activeOnly = filters.activeOnly ?? false;
   const orchestratedOnly = filters.orchestratedOnly ?? false;
   const projectFilter =
     filters.projectKey && filters.projectKey !== "all" ? filters.projectKey : null;
@@ -548,8 +576,7 @@ export function buildOrchestratorGraph(input: {
   }
 
   const candidateEdges: Array<OrchestratorGraphEdge> = [];
-  const candidateChildrenMap = new Map<string, Array<string>>();
-  const candidateDegreeMap = new Map<string, number>();
+  const candidateParentMap = new Map<string, string>();
 
   for (const entry of candidates.values()) {
     if (entry.kind === "nativeSubagent") {
@@ -560,14 +587,7 @@ export function buildOrchestratorGraph(input: {
         kind: "subagent",
         crossEnvironment: false,
       });
-      const list = candidateChildrenMap.get(entry.parentId);
-      if (list) {
-        list.push(entry.id);
-      } else {
-        candidateChildrenMap.set(entry.parentId, [entry.id]);
-      }
-      candidateDegreeMap.set(entry.parentId, (candidateDegreeMap.get(entry.parentId) ?? 0) + 1);
-      candidateDegreeMap.set(entry.id, (candidateDegreeMap.get(entry.id) ?? 0) + 1);
+      candidateParentMap.set(entry.id, entry.parentId);
       continue;
     }
 
@@ -582,19 +602,47 @@ export function buildOrchestratorGraph(input: {
       kind: link.edgeKind,
       crossEnvironment: link.crossEnvironment,
     });
-    const list = candidateChildrenMap.get(link.parentId);
-    if (list) {
-      list.push(entry.id);
-    } else {
-      candidateChildrenMap.set(link.parentId, [entry.id]);
-    }
-    candidateDegreeMap.set(link.parentId, (candidateDegreeMap.get(link.parentId) ?? 0) + 1);
-    candidateDegreeMap.set(entry.id, (candidateDegreeMap.get(entry.id) ?? 0) + 1);
+    candidateParentMap.set(entry.id, link.parentId);
   }
 
-  // Filter by orchestratedOnly and searchQuery
+  const isCandidateActive = (entry: CandidateEntry): boolean =>
+    entry.kind === "thread"
+      ? isThreadShellActive(entry.thread)
+      : ACTIVE_RUN_STATUSES.has(entry.subagent.status);
+
+  // When activeOnly is enabled, keep only working/active agents plus any parent/ancestor
+  // orchestrators needed to keep active subagents connected.
+  let activeAllowedIds: Set<string> | null = null;
+  if (activeOnly) {
+    activeAllowedIds = new Set<string>();
+    for (const entry of candidates.values()) {
+      if (!isCandidateActive(entry)) continue;
+      let cursor: string | undefined = entry.id;
+      while (cursor !== undefined && !activeAllowedIds.has(cursor)) {
+        activeAllowedIds.add(cursor);
+        cursor = candidateParentMap.get(cursor);
+      }
+    }
+  }
+
+  const candidateDegreeMap = new Map<string, number>();
+  for (const edge of candidateEdges) {
+    if (
+      activeAllowedIds !== null &&
+      (!activeAllowedIds.has(edge.sourceId) || !activeAllowedIds.has(edge.targetId))
+    ) {
+      continue;
+    }
+    candidateDegreeMap.set(edge.sourceId, (candidateDegreeMap.get(edge.sourceId) ?? 0) + 1);
+    candidateDegreeMap.set(edge.targetId, (candidateDegreeMap.get(edge.targetId) ?? 0) + 1);
+  }
+
+  // Filter by activeOnly, orchestratedOnly, and searchQuery
   const survivingIds = new Set<string>();
   for (const entry of candidates.values()) {
+    if (activeAllowedIds !== null && !activeAllowedIds.has(entry.id)) {
+      continue;
+    }
     if (orchestratedOnly && (candidateDegreeMap.get(entry.id) ?? 0) === 0) {
       continue;
     }
@@ -701,10 +749,7 @@ export function buildOrchestratorGraph(input: {
     const edgeKindFromParent =
       parentEdge?.kind ??
       (entry.kind === "thread" ? (entry.parentLink?.edgeKind ?? null) : "subagent");
-    const isActive =
-      entry.kind === "thread"
-        ? isThreadShellActive(entry.thread)
-        : ACTIVE_RUN_STATUSES.has(entry.subagent.status);
+    const isActive = isCandidateActive(entry);
     const isOrchestrator = childCount > 0;
     const radius = computeNodeRadius({
       childCount,
@@ -741,6 +786,7 @@ export function buildOrchestratorGraph(input: {
       color: palette.color,
       glowColor: palette.glowColor,
       family: palette.family,
+      companyBrand: palette.companyBrand,
       familyLabel: palette.familyLabel,
       parentId: parentEdge?.sourceId ?? null,
       parentTitle,

@@ -4,6 +4,7 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
+  DownloadIcon,
   FlameIcon,
   GaugeIcon,
   LayersIcon,
@@ -17,6 +18,7 @@ import { useEffect, useState } from "react";
 import { cn } from "../../lib/utils";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { readPreparedConnection, usePreparedConnection } from "../../state/session";
+import { ClaudeAI, GeminiIcon, OpenAI } from "../Icons";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -96,6 +98,7 @@ interface AgySnapshot {
     readonly google: ReadonlyArray<AgyAccountRow>;
     readonly codex: ReadonlyArray<AgyAccountRow>;
   };
+  readonly codex_cli_importable?: boolean;
   readonly installed?: boolean;
   readonly agy_bin?: string;
   readonly provider_registered?: boolean;
@@ -163,6 +166,25 @@ function lowestAccountPct(row: AgyAccountRow | undefined): number | null {
     }
   }
   return best;
+}
+
+function renderQuotaGroupIcon(label: string) {
+  const low = label.toLowerCase();
+  if (
+    low.includes("chatgpt") ||
+    low.includes("codex") ||
+    low.includes("openai") ||
+    low.includes("gpt")
+  ) {
+    return <OpenAI className="size-3.5 shrink-0 text-success" />;
+  }
+  if (low.includes("claude")) {
+    return <ClaudeAI className="size-3.5 shrink-0" />;
+  }
+  if (low.includes("gemini")) {
+    return <GeminiIcon className="size-3.5 shrink-0" />;
+  }
+  return null;
 }
 
 export function AgyHarnessControl() {
@@ -354,9 +376,30 @@ export function AgyHarnessControl() {
     setBusyAction(null);
   };
 
+  const handleImportCodex = async () => {
+    setBusyAction("import-codex");
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/codex/import", {
+        method: "POST",
+      });
+      setSnapshot(data);
+      setNotice(gt`Imported ChatGPT account from Codex CLI and refreshed live limits.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+    setBusyAction(null);
+  };
+
   const activeGoogleName = snapshot?.active.gemini ?? snapshot?.active_profile ?? null;
   const activeGoogleRow = snapshot?.accounts.google.find((row) => row.name === activeGoogleName);
   const activeLowestPct = lowestAccountPct(activeGoogleRow);
+  const activeCodexName = snapshot?.active.gpt ?? null;
+  const activeCodexRow =
+    snapshot?.accounts.codex.find((row) => row.name === activeCodexName) ??
+    snapshot?.accounts.codex[0];
+  const activeCodexLowestPct = lowestAccountPct(activeCodexRow);
 
   const tabs = [
     { id: "limits", label: gt`Limits`, icon: GaugeIcon },
@@ -392,13 +435,24 @@ export function AgyHarnessControl() {
             <T>AGY</T>
           </span>
           <span className="truncate text-muted-foreground">
-            {activeGoogleName ?? (loading ? gt`loading…` : gt`pool`)}
+            {activeGoogleName ?? activeCodexName ?? (loading ? gt`loading…` : gt`pool`)}
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-1.5">
           {activeLowestPct !== null ? (
             <span className={cn("font-mono text-2xs font-medium", pctTextColor(activeLowestPct))}>
               {Math.round(activeLowestPct)}%
+            </span>
+          ) : null}
+          {activeCodexLowestPct !== null ? (
+            <span
+              className={cn(
+                "inline-flex items-center gap-0.5 font-mono text-2xs font-medium",
+                pctTextColor(activeCodexLowestPct),
+              )}
+            >
+              <OpenAI className="size-2.5 shrink-0 text-success" aria-hidden="true" />
+              <span>{Math.round(activeCodexLowestPct)}%</span>
             </span>
           ) : null}
           {snapshot?.auto_drain ? (
@@ -532,7 +586,10 @@ export function AgyHarnessControl() {
                             key={`shared:${group.label}`}
                             className="rounded-md border border-border/50 bg-background/70 p-2.5 text-xs"
                           >
-                            <div className="mb-1.5 font-medium text-foreground">{group.label}</div>
+                            <div className="mb-1.5 flex items-center gap-1.5 font-medium text-foreground">
+                              {renderQuotaGroupIcon(group.label)}
+                              <span>{group.label}</span>
+                            </div>
                             <div className="space-y-1.5">
                               {group.buckets.map((bucket) => {
                                 const pct = Math.max(0, Math.min(100, bucket.avg * 100));
@@ -570,12 +627,52 @@ export function AgyHarnessControl() {
                     </div>
                   ) : null}
 
+                  {snapshot?.codex_cli_importable ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success/10 p-3 text-xs">
+                      <div className="flex items-center gap-2">
+                        <OpenAI className="size-4 shrink-0 text-success" />
+                        <div className="space-y-0.5">
+                          <div className="font-medium text-foreground">
+                            <T>ChatGPT account found in Codex CLI</T>
+                          </div>
+                          <div className="text-muted-foreground">
+                            <T>
+                              Import your local Codex CLI login to track 5-Hour &amp; Weekly ChatGPT
+                              limits here.
+                            </T>
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleImportCodex()}
+                      >
+                        <DownloadIcon className="size-3.5" />
+                        <span>
+                          {busyAction === "import-codex" ? gt`Importing…` : gt`Import Codex CLI`}
+                        </span>
+                      </Button>
+                    </div>
+                  ) : null}
+
                   {accountSections.map(({ key, title }) => {
                     const rows = snapshot?.accounts[key] ?? [];
                     if (rows.length === 0) return null;
                     return (
                       <div key={key} className="space-y-2">
-                        <div className="text-xs font-semibold text-muted-foreground">{title}</div>
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                          {key === "google" ? (
+                            <>
+                              <GeminiIcon className="size-3.5 shrink-0" />
+                              <ClaudeAI className="size-3.5 shrink-0" />
+                            </>
+                          ) : (
+                            <OpenAI className="size-3.5 shrink-0 text-success" />
+                          )}
+                          <span>{title}</span>
+                        </div>
                         <div className="space-y-2">
                           {rows.map((row) => {
                             const cooldownEntries = Object.entries(row.cooldowns);
@@ -689,8 +786,9 @@ export function AgyHarnessControl() {
                                         key={group.label}
                                         className="rounded-md bg-muted/40 p-2 text-xs"
                                       >
-                                        <div className="mb-1.5 font-medium text-foreground">
-                                          {group.label}
+                                        <div className="mb-1.5 flex items-center gap-1.5 font-medium text-foreground">
+                                          {renderQuotaGroupIcon(group.label)}
+                                          <span>{group.label}</span>
                                         </div>
                                         <div className="space-y-1.5">
                                           {group.buckets.map((bucket) => {
@@ -754,12 +852,44 @@ export function AgyHarnessControl() {
                     />
                   </div>
 
+                  {snapshot?.codex_cli_importable ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success/10 p-3 text-xs">
+                      <div className="flex items-center gap-2">
+                        <OpenAI className="size-4 shrink-0 text-success" />
+                        <span className="font-medium text-foreground">
+                          <T>Import ChatGPT login from Codex CLI (~/.codex/auth.json)</T>
+                        </span>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleImportCodex()}
+                      >
+                        <DownloadIcon className="size-3.5" />
+                        <span>
+                          {busyAction === "import-codex" ? gt`Importing…` : gt`Import Codex CLI`}
+                        </span>
+                      </Button>
+                    </div>
+                  ) : null}
+
                   {accountSections.map(({ key, title }) => {
                     const rows = snapshot?.accounts[key] ?? [];
                     if (rows.length === 0) return null;
                     return (
                       <div key={`acct:${key}`} className="space-y-2">
-                        <div className="text-xs font-semibold text-muted-foreground">{title}</div>
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                          {key === "google" ? (
+                            <>
+                              <GeminiIcon className="size-3.5 shrink-0" />
+                              <ClaudeAI className="size-3.5 shrink-0" />
+                            </>
+                          ) : (
+                            <OpenAI className="size-3.5 shrink-0 text-success" />
+                          )}
+                          <span>{title}</span>
+                        </div>
                         <div className="space-y-2">
                           {rows.map((row) => {
                             const isActive = row.active_for.length > 0;
@@ -934,7 +1064,9 @@ export function AgyHarnessControl() {
 
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
-                      <div className="text-xs font-semibold text-muted-foreground">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                        <GeminiIcon className="size-3.5 shrink-0" />
+                        <ClaudeAI className="size-3.5 shrink-0" />
                         <T>Google Eating Order (top → bottom)</T>
                       </div>
                       <Button
@@ -1001,6 +1133,66 @@ export function AgyHarnessControl() {
                       })}
                     </div>
                   </div>
+
+                  {snapshot.order.codex.length > 0 ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                        <OpenAI className="size-3.5 shrink-0 text-success" />
+                        <T>ChatGPT / Codex Eating Order (top → bottom)</T>
+                      </div>
+                      <div className="space-y-1.5">
+                        {snapshot.order.codex.map((name, idx) => {
+                          const row = snapshot.accounts.codex.find((a) => a.name === name);
+                          const isActive = Boolean(row && row.active_for.length > 0);
+                          return (
+                            <div
+                              key={`codex:${name}`}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2"
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <span className="font-mono text-xs text-muted-foreground">
+                                  #{idx + 1}
+                                </span>
+                                <span className="text-sm font-medium">{name}</span>
+                                {row?.email ? (
+                                  <span className="truncate text-xs text-muted-foreground">
+                                    {row.email}
+                                  </span>
+                                ) : null}
+                                {isActive ? (
+                                  <Badge size="sm" variant="default">
+                                    <T>Eating now</T>
+                                  </Badge>
+                                ) : null}
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  disabled={idx === 0 || busyAction !== null}
+                                  onClick={() => handleMoveInQueue("codex", idx, -1)}
+                                  aria-label={gt`Move up`}
+                                >
+                                  <ArrowUpIcon className="size-3.5" />
+                                </Button>
+                                <Button
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  disabled={
+                                    idx === snapshot.order.codex.length - 1 || busyAction !== null
+                                  }
+                                  onClick={() => handleMoveInQueue("codex", idx, 1)}
+                                  aria-label={gt`Move down`}
+                                >
+                                  <ArrowDownIcon className="size-3.5" />
+                                </Button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>

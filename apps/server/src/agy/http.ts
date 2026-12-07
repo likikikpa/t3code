@@ -326,10 +326,31 @@ interface ProjectedSubagentSqlRow {
 interface DynamicToolSubagentSqlRow {
   readonly turn_item_id: string;
   readonly thread_id: string;
+  readonly run_id?: string | null;
+  readonly run_status?: string | null;
   readonly status: string;
   readonly updated_at: string;
   readonly payload_json: string;
 }
+
+const ACTIVE_SUBAGENT_STATUSES = new Set([
+  "running",
+  "starting",
+  "preparing",
+  "waiting",
+  "queued",
+  "inProgress",
+  "working",
+  "active",
+]);
+
+const TERMINAL_TOOL_FAILURE_STATUSES = new Set([
+  "failed",
+  "cancelled",
+  "canceled",
+  "interrupted",
+  "error",
+]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -367,12 +388,35 @@ function isNativeSubagentTool(title: string | null, toolName: string | null): bo
   );
 }
 
+function isManageSubagentsTool(title: string | null, toolName: string | null): boolean {
+  const hay = `${title ?? ""} ${toolName ?? ""}`.toLowerCase();
+  return hay.includes("manage_subagents");
+}
+
+function resolveToolCallSubagentStatus(
+  itemStatus: string,
+  runStatus: string | null | undefined,
+): string {
+  const normalizedItem = itemStatus.trim();
+  if (TERMINAL_TOOL_FAILURE_STATUSES.has(normalizedItem)) {
+    return normalizedItem;
+  }
+  const normalizedRun = runStatus?.trim();
+  if (normalizedRun) {
+    if (ACTIVE_SUBAGENT_STATUSES.has(normalizedRun)) {
+      return "running";
+    }
+    return normalizedRun;
+  }
+  return normalizedItem || "completed";
+}
+
 export function extractGraphNativeSubagents(input: {
   readonly projectedRows: ReadonlyArray<ProjectedSubagentSqlRow>;
   readonly toolRows: ReadonlyArray<DynamicToolSubagentSqlRow>;
 }): ReadonlyArray<GraphNativeSubagentEntry> {
   const results: Array<GraphNativeSubagentEntry> = [];
-  const seenKeys = new Set<string>();
+  const projectedKeys = new Set<string>();
 
   for (const row of input.projectedRows) {
     let payload: Record<string, unknown> | null = null;
@@ -416,11 +460,31 @@ export function extractGraphNativeSubagents(input: {
       source: "projection",
     };
     results.push(entry);
-    seenKeys.add(`${row.thread_id}::${role.toLowerCase()}`);
+    projectedKeys.add(`${row.thread_id}::${role.toLowerCase()}`);
     if (typeName) {
-      seenKeys.add(`${row.thread_id}::${typeName.toLowerCase()}`);
+      projectedKeys.add(`${row.thread_id}::${typeName.toLowerCase()}`);
     }
   }
+
+  // Keep latest tool-call invocation per (thread_id, role) so a newer active run
+  // is never shadowed by an earlier completed/cancelled run of the same role.
+  const toolEntriesByKey = new Map<
+    string,
+    { entry: GraphNativeSubagentEntry; runId: string | null }
+  >();
+  const toolKeyOrder: Array<string> = [];
+
+  const upsertToolEntry = (
+    dedupKey: string,
+    entry: GraphNativeSubagentEntry,
+    runId: string | null,
+  ) => {
+    if (projectedKeys.has(dedupKey)) return;
+    if (!toolEntriesByKey.has(dedupKey)) {
+      toolKeyOrder.push(dedupKey);
+    }
+    toolEntriesByKey.set(dedupKey, { entry, runId });
+  };
 
   for (const row of input.toolRows) {
     let payload: Record<string, unknown> | null = null;
@@ -433,14 +497,41 @@ export function extractGraphNativeSubagents(input: {
 
     const title = asNonEmptyString(payload.title);
     const toolName = asNonEmptyString(payload.toolName);
-    if (!isNativeSubagentTool(title, toolName)) continue;
-
     const toolInput = asRecord(payload.input);
+    const runId = row.run_id ?? asNonEmptyString(payload.runId);
+
+    if (isManageSubagentsTool(title, toolName) && toolInput) {
+      const action = (
+        asNonEmptyString(toolInput.Action) ??
+        asNonEmptyString(toolInput.action) ??
+        ""
+      ).toLowerCase();
+      if (action === "kill_all" || action === "kill") {
+        for (const [key, item] of toolEntriesByKey) {
+          if (
+            item.entry.parentThreadId === row.thread_id &&
+            (runId === null || item.runId === runId) &&
+            ACTIVE_SUBAGENT_STATUSES.has(item.entry.status)
+          ) {
+            toolEntriesByKey.set(key, {
+              ...item,
+              entry: { ...item.entry, status: "cancelled" },
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (!isNativeSubagentTool(title, toolName)) continue;
     if (!toolInput) continue;
 
     const startedAt = asNonEmptyString(payload.startedAt);
     const completedAt = asNonEmptyString(payload.completedAt);
-    const baseStatus = row.status || "completed";
+    const effectiveStatus = resolveToolCallSubagentStatus(
+      row.status || "completed",
+      row.run_status,
+    );
 
     // Antigravity native `invoke_subagent({ Subagents: [{ Role, TypeName, Model, Prompt }] })`
     const subagentsList = Array.isArray(toolInput.Subagents)
@@ -465,8 +556,6 @@ export function extractGraphNativeSubagents(input: {
           typeName ??
           `Subagent #${idx + 1}`;
         const dedupKey = `${row.thread_id}::${role.toLowerCase()}`;
-        if (seenKeys.has(dedupKey)) return;
-        seenKeys.add(dedupKey);
 
         const model = normalizeSubagentModel(
           asNonEmptyString(spec.Model) ?? asNonEmptyString(spec.model),
@@ -475,20 +564,24 @@ export function extractGraphNativeSubagents(input: {
           asNonEmptyString(spec.Prompt) ?? asNonEmptyString(spec.prompt),
         );
 
-        results.push({
-          id: `${row.turn_item_id}:subagent:${idx}`,
-          parentThreadId: row.thread_id,
-          title: role,
-          role,
-          typeName,
-          model,
-          status: baseStatus,
-          promptPreview,
-          startedAt,
-          completedAt,
-          updatedAt: row.updated_at,
-          source: "tool_call",
-        });
+        upsertToolEntry(
+          dedupKey,
+          {
+            id: `${row.turn_item_id}:subagent:${idx}`,
+            parentThreadId: row.thread_id,
+            title: role,
+            role,
+            typeName,
+            model,
+            status: effectiveStatus,
+            promptPreview,
+            startedAt,
+            completedAt: ACTIVE_SUBAGENT_STATUSES.has(effectiveStatus) ? null : completedAt,
+            updatedAt: row.updated_at,
+            source: "tool_call",
+          },
+          runId,
+        );
       });
       continue;
     }
@@ -517,9 +610,6 @@ export function extractGraphNativeSubagents(input: {
     if (!role) continue;
 
     const dedupKey = `${row.thread_id}::${role.toLowerCase()}`;
-    if (seenKeys.has(dedupKey)) continue;
-    seenKeys.add(dedupKey);
-
     const model = normalizeSubagentModel(
       asNonEmptyString(toolInput.Model) ?? asNonEmptyString(toolInput.model),
     );
@@ -529,20 +619,31 @@ export function extractGraphNativeSubagents(input: {
         asNonEmptyString(toolInput.task),
     );
 
-    results.push({
-      id: `${row.turn_item_id}:subagent:0`,
-      parentThreadId: row.thread_id,
-      title: role,
-      role,
-      typeName,
-      model,
-      status: baseStatus,
-      promptPreview,
-      startedAt,
-      completedAt,
-      updatedAt: row.updated_at,
-      source: "tool_call",
-    });
+    upsertToolEntry(
+      dedupKey,
+      {
+        id: `${row.turn_item_id}:subagent:0`,
+        parentThreadId: row.thread_id,
+        title: role,
+        role,
+        typeName,
+        model,
+        status: effectiveStatus,
+        promptPreview,
+        startedAt,
+        completedAt: ACTIVE_SUBAGENT_STATUSES.has(effectiveStatus) ? null : completedAt,
+        updatedAt: row.updated_at,
+        source: "tool_call",
+      },
+      runId,
+    );
+  }
+
+  for (const key of toolKeyOrder) {
+    const record = toolEntriesByKey.get(key);
+    if (record) {
+      results.push(record.entry);
+    }
   }
 
   return results;
@@ -568,6 +669,17 @@ const removeAccountRoute = HttpRouter.add(
     const provider =
       rawBody.provider === "google" || rawBody.provider === "codex" ? rawBody.provider : "auto";
     const data = yield* runAgyT3Command(["remove", profile, "--provider", provider], 15_000);
+    const enriched = yield* enrichWithProviderState(data);
+    return yield* jsonOk(enriched);
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
+const importCodexRoute = HttpRouter.add(
+  "POST",
+  "/api/agy/codex/import",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationOperateScope);
+    const data = yield* runAgyT3Command(["import-codex"], 45_000);
     const enriched = yield* enrichWithProviderState(data);
     return yield* jsonOk(enriched);
   }).pipe(Effect.catch((error) => jsonError(error, 502))),
@@ -600,11 +712,14 @@ const graphSubagentsRoute = HttpRouter.add(
       SELECT
         i.turn_item_id,
         i.thread_id,
+        i.run_id,
+        r.status AS run_status,
         i.status,
         i.updated_at,
         i.payload_json
       FROM orchestration_v2_projection_turn_items AS i
       JOIN orchestration_v2_projection_threads AS t ON t.thread_id = i.thread_id
+      LEFT JOIN orchestration_v2_projection_runs AS r ON r.run_id = i.run_id
       WHERE t.deleted_at IS NULL
         AND i.type = 'dynamic_tool'
         AND (
@@ -613,6 +728,7 @@ const graphSubagentsRoute = HttpRouter.add(
           OR i.payload_json LIKE '%spawn_agent%'
           OR i.payload_json LIKE '%"swarm"%'
           OR i.payload_json LIKE '%Running swarm%'
+          OR i.payload_json LIKE '%manage_subagents%'
         )
       ORDER BY i.ordinal ASC
     `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<DynamicToolSubagentSqlRow>));
@@ -628,6 +744,7 @@ export const layer = Layer.mergeAll(
   switchRoute,
   drainRoute,
   removeAccountRoute,
+  importCodexRoute,
   graphSubagentsRoute,
   ensureProviderRoute,
 );
