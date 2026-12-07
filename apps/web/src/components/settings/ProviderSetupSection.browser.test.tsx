@@ -208,4 +208,37 @@ describe("Antigravity setup", () => {
     );
     expect(screen.occurrences("Signed in.")).toBe(1);
   });
+
+  it("shows an indeterminate status instead of Downloading 0.0 MB. until bytes arrive", async () => {
+    resetSetup();
+    setup.installation = {
+      driver: ProviderDriverKind.make("antigravity"),
+      operationId: "op-1",
+      phase: "downloading",
+      downloadedBytes: 0,
+      totalBytes: null,
+      version: null,
+      installedVersion: null,
+      canRemove: false,
+      message: "Running the Antigravity installer.",
+    };
+    await using screen = await renderSetup();
+    expect(screen.occurrences("Running the Antigravity installer.")).toBe(1);
+    expect(screen.occurrences("Downloading 0.0 MB.")).toBe(0);
+
+    setup.installation = {
+      ...setup.installation,
+      message: null,
+    };
+    await publish();
+    expect(screen.occurrences("Installing Antigravity…")).toBe(1);
+    expect(screen.occurrences("Downloading 0.0 MB.")).toBe(0);
+
+    setup.installation = {
+      ...setup.installation,
+      downloadedBytes: 3_200_000,
+    };
+    await publish();
+    expect(screen.occurrences("Downloading 3.2 MB.")).toBe(1);
+  });
 });

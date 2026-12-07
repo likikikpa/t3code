@@ -1,5 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { m } from "~/i18n/messages";
+import { m, type MessageResolver } from "~/i18n/messages";
 import {
   isAtomCommandInterrupted,
   settlePromise,
@@ -10,10 +10,11 @@ import {
   ANTIGRAVITY_AUTH_METHODS,
   type AntigravityAuthMethod,
   type EnvironmentId,
+  type ProviderInstallState,
   type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { T, useGT, useMessages } from "gt-react";
+import { T, msg, useGT, useMessages } from "gt-react";
 import { useRef, useState } from "react";
 import { Trash2Icon } from "lucide-react";
 
@@ -50,6 +51,52 @@ export function readAntigravityAuthMethod(config: unknown): AntigravityAuthMetho
   return (
     ANTIGRAVITY_AUTH_METHODS.find((method) => method.value === value)?.value ?? "oauth-personal"
   );
+}
+
+export function formatProviderInstallationStatus(
+  input: {
+    readonly installation: ProviderInstallState | null;
+    readonly name: string;
+    readonly installed: boolean;
+    readonly usesCustomBinary: boolean;
+    readonly enabled: boolean;
+  },
+  resolve: MessageResolver = m,
+): string {
+  const { installation, name, installed, usesCustomBinary, enabled } = input;
+  if (installation === null) {
+    return resolve(msg`Checking ${{ name }}.`);
+  }
+  if (installation.phase === "downloading") {
+    if (installation.totalBytes === null) {
+      return installation.downloadedBytes > 0
+        ? resolve(
+            msg`Downloading ${{ downloaded: (installation.downloadedBytes / 1_000_000).toFixed(1) }} MB.`,
+          )
+        : installation.message?.trim() || resolve(msg`Installing ${{ name }}…`);
+    }
+    return resolve(
+      msg`Downloading ${{ downloaded: (installation.downloadedBytes / 1_000_000).toFixed(1) }} MB of ${{ total: (installation.totalBytes / 1_000_000).toFixed(1) }} MB.`,
+    );
+  }
+  if (installation.phase === "extracting") {
+    return resolve(msg`Extracting ${{ name }}.`);
+  }
+  if (installation.phase === "verifying") {
+    return resolve(msg`Checking ${{ name }}.`);
+  }
+  if (installed) {
+    return resolve(msg`Installed.`);
+  }
+  if (usesCustomBinary) {
+    return enabled
+      ? resolve(msg`The configured ${{ name }} binary is unavailable.`)
+      : resolve(msg`The configured ${{ name }} binary has not been checked.`);
+  }
+  if (installation.totalBytes) {
+    return resolve(msg`${{ size: Math.ceil(installation.totalBytes / 1_000_000) }} MB download.`);
+  }
+  return resolve(msg`Not installed.`);
 }
 
 /** Install and sign-in for a provider that reports it can install itself, as Antigravity does. */
@@ -122,11 +169,12 @@ function ProviderSetupActions({
   readonly managedRuntime: boolean;
 }) {
   const gt = useGT();
+  const messages = useMessages();
   const target = { environmentId, input: { instanceId } };
-  const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target), useMessages());
+  const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target), messages);
   const installQuery = useEnvironmentQuery(
     serverEnvironment.providerInstallState(target),
-    useMessages(),
+    messages,
   );
   const auth = authQuery.data;
   const installation = installQuery.data;
@@ -151,26 +199,10 @@ function ProviderSetupActions({
     provider.installed || (!usesCustomBinary && installation?.installedVersion != null);
   const queryError = authQuery.error ?? installQuery.error;
   const actionsDisabled = pendingLabel !== null || queryError !== null;
-  const installationStatusMessage =
-    installation === null
-      ? gt`Checking ${{ name }}.`
-      : installation?.phase === "downloading"
-        ? installation.totalBytes === null
-          ? gt`Downloading ${{ downloaded: (installation.downloadedBytes / 1_000_000).toFixed(1) }} MB.`
-          : gt`Downloading ${{ downloaded: (installation.downloadedBytes / 1_000_000).toFixed(1) }} MB of ${{ total: (installation.totalBytes / 1_000_000).toFixed(1) }} MB.`
-        : installation?.phase === "extracting"
-          ? gt`Extracting ${{ name }}.`
-          : installation?.phase === "verifying"
-            ? gt`Checking ${{ name }}.`
-            : installed
-              ? gt`Installed.`
-              : usesCustomBinary
-                ? enabled
-                  ? gt`The configured ${{ name }} binary is unavailable.`
-                  : gt`The configured ${{ name }} binary has not been checked.`
-                : installation?.totalBytes
-                  ? gt`${{ size: Math.ceil(installation.totalBytes / 1_000_000) }} MB download.`
-                  : gt`Not installed.`;
+  const installationStatusMessage = formatProviderInstallationStatus(
+    { installation, name, installed, usesCustomBinary, enabled },
+    messages,
+  );
 
   async function runCommand<A, E>(
     label: string,

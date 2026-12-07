@@ -163,9 +163,8 @@ export function AgyHarnessControl() {
       setSnapshot(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRefreshingLimits(false);
     }
+    setRefreshingLimits(false);
   };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial local agy-harness pool status from the backend once the environment connection is ready
@@ -215,9 +214,8 @@ export function AgyHarnessControl() {
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
     }
+    setBusyAction(null);
   };
 
   const handleUpdateDrain = async (patch: {
@@ -241,9 +239,8 @@ export function AgyHarnessControl() {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
     }
+    setBusyAction(null);
   };
 
   const handleMoveInQueue = (provider: "google" | "codex", index: number, delta: -1 | 1) => {
@@ -273,9 +270,8 @@ export function AgyHarnessControl() {
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
     }
+    setBusyAction(null);
   };
 
   const activeGoogleName = snapshot?.active.gemini ?? snapshot?.active_profile ?? null;
@@ -375,7 +371,7 @@ export function AgyHarnessControl() {
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success/10 p-3 text-xs">
                   <div className="space-y-0.5">
                     <div className="font-medium text-foreground">
-                      <T>Connect AGY ACP Bridge to T3 Code</T>
+                      <T>Connect AGY ACP Bridge to AGY</T>
                     </div>
                     <div className="text-muted-foreground">
                       <T>

@@ -61,12 +61,14 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
         `mkdir -p "$HOME/.local/bin"\ncat > "$HOME/.local/bin/claude" <<'EOF'\n${claudeCli}EOF\nchmod +x "$HOME/.local/bin/claude"\n`,
       );
       const phases: Array<ProviderInstallState["phase"]> = [];
+      let downloadingState: ProviderInstallState | undefined;
       const subscribed = yield* Deferred.make<void>();
       const watching = yield* service.changes("claudeAgent").pipe(
         Stream.tap((state) =>
-          Effect.sync(() => phases.push(state.phase)).pipe(
-            Effect.andThen(Deferred.succeed(subscribed, undefined)),
-          ),
+          Effect.sync(() => {
+            phases.push(state.phase);
+            if (state.phase === "downloading") downloadingState = state;
+          }).pipe(Effect.andThen(Deferred.succeed(subscribed, undefined))),
         ),
         Stream.filter((state) => isTerminal(state)),
         Stream.runHead,
@@ -85,6 +87,25 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
         installedVersion: "2.1.400",
       });
       assert.includeMembers(phases, ["downloading", "verifying", "succeeded"]);
+      assert.deepInclude(downloadingState, {
+        phase: "downloading",
+        downloadedBytes: 0,
+        totalBytes: null,
+        message: "Running the Claude Code installer.",
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("reports AGY when the installer succeeds without placing the CLI on PATH", () =>
+    Effect.gen(function* () {
+      const { service, env, finished } = yield* makeHarness("exit 0\n");
+      const started = yield* service.start({ driver: "codex", env });
+      const done = yield* finished("codex", started.operationId);
+      assert.strictEqual(done.phase, "failed");
+      assert.strictEqual(
+        done.message,
+        "The Codex installer finished, but AGY cannot find the CLI.",
+      );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
