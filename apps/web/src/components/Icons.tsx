@@ -491,6 +491,32 @@ export const ACPRegistryIcon: Icon = ({ className, ...props }) => (
   </svg>
 );
 
+export const GeminiIcon: Icon = (props) => {
+  const gradientId = useId();
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
+      <defs>
+        <linearGradient
+          id={gradientId}
+          x1="3"
+          y1="21"
+          x2="21"
+          y2="3"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="#4285F4" />
+          <stop offset="50%" stopColor="#9B72CB" />
+          <stop offset="100%" stopColor="#E25B88" />
+        </linearGradient>
+      </defs>
+      <path
+        d="M12 24A14.304 14.304 0 0 0 0 12A14.304 14.304 0 0 0 12 0A14.304 14.304 0 0 0 24 12A14.304 14.304 0 0 0 12 24Z"
+        fill={`url(#${gradientId})`}
+      />
+    </svg>
+  );
+};
+
 export const MacScreenRecordingIcon: Icon = (props) => {
   const gradientId = useId();
   return (

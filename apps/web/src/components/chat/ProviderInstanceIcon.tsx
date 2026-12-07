@@ -11,6 +11,7 @@ import {
   AnthropicIcon,
   AntigravityIcon,
   ClaudeAI,
+  GeminiIcon,
   Icon,
   OllamaIcon,
   OpenAI,
@@ -86,6 +87,35 @@ function resolveProviderInstanceAcpRegistryIconUrl(input: {
   );
 }
 
+export function isGeminiAgyProvider(input: {
+  readonly driverKind: ProviderDriverKind;
+  readonly displayName: string;
+  readonly acpRegistryAgentId?: string | undefined;
+  readonly acpRegistryIconUrl?: string | undefined;
+}): boolean {
+  if (input.driverKind !== "acpRegistry") return false;
+  if (resolveOfficialAcpRegistryIconUrl(input.acpRegistryIconUrl ?? null) !== null) {
+    return false;
+  }
+  const agentId = input.acpRegistryAgentId?.trim().toLowerCase() ?? "";
+  if (
+    agentId === "agy-harness" ||
+    agentId === "antigravity-acp" ||
+    agentId === "gemini" ||
+    agentId.startsWith("agy") ||
+    agentId.startsWith("gemini")
+  ) {
+    return true;
+  }
+  const displayName = input.displayName.trim().toLowerCase();
+  return (
+    displayName === "agy" ||
+    displayName === "agy harness" ||
+    displayName.startsWith("agy ") ||
+    displayName.includes("gemini")
+  );
+}
+
 export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
   driverKind: ProviderDriverKind;
   displayName: string;
@@ -120,6 +150,12 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     agentId: props.acpRegistryAgentId,
     iconUrl: props.acpRegistryIconUrl,
   });
+  const useGeminiAgyIcon = isGeminiAgyProvider({
+    driverKind: props.driverKind,
+    displayName: props.displayName,
+    acpRegistryAgentId: props.acpRegistryAgentId,
+    acpRegistryIconUrl: props.acpRegistryIconUrl,
+  });
 
   return (
     <span
@@ -131,11 +167,15 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
       data-provider-accent-color={accentColor}
     >
       {isAcpRegistry ? (
-        <AcpRegistryAgentIcon
-          className={cn("size-5 rounded-none bg-transparent", iconClassName)}
-          fallbackClassName="size-full"
-          icon={acpRegistryIconUrl}
-        />
+        useGeminiAgyIcon ? (
+          <GeminiIcon className={cn("size-5 shrink-0", iconClassName)} aria-hidden />
+        ) : (
+          <AcpRegistryAgentIcon
+            className={cn("size-5 rounded-none bg-transparent", iconClassName)}
+            fallbackClassName="size-full"
+            icon={acpRegistryIconUrl}
+          />
+        )
       ) : isCustomEndpoint ? (
         // The tile is a size container: below ~18px it keeps one letter and drops the mark.
         <span
