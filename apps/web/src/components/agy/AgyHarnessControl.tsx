@@ -187,6 +187,38 @@ function renderQuotaGroupIcon(label: string) {
   return null;
 }
 
+function mergeSnapshotKeepingQuota(prev: AgySnapshot | null, data: AgySnapshot): AgySnapshot {
+  if (!prev) return data;
+  const mergeRows = (
+    prevRows: ReadonlyArray<AgyAccountRow>,
+    nextRows: ReadonlyArray<AgyAccountRow>,
+  ): ReadonlyArray<AgyAccountRow> => {
+    const prevByName = new Map(prevRows.map((row) => [row.name, row]));
+    return nextRows.map((row) => {
+      const existing = prevByName.get(row.name);
+      if (!existing || row.groups.length > 0 || row.error) return row;
+      return {
+        ...row,
+        groups: existing.groups,
+        error: existing.error,
+        reason: existing.reason,
+      };
+    });
+  };
+  const nextShared =
+    data.shared_quota && data.shared_quota.groups.length > 0
+      ? data.shared_quota
+      : prev.shared_quota;
+  return {
+    ...data,
+    accounts: {
+      google: mergeRows(prev.accounts.google, data.accounts.google),
+      codex: mergeRows(prev.accounts.codex, data.accounts.codex),
+    },
+    ...(nextShared ? { shared_quota: nextShared } : {}),
+  };
+}
+
 export function AgyHarnessControl() {
   const gt = useGT();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -255,7 +287,7 @@ export function AgyHarnessControl() {
         method: "POST",
         body: { profile, family, studio: syncStudio },
       });
-      setSnapshot(data);
+      setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data));
       setNotice(
         data.studio_synced
           ? gt`Active account switched to ${profile} (synced to Android Studio).`
@@ -280,37 +312,7 @@ export function AgyHarnessControl() {
           body: { profile, provider },
         },
       );
-      setSnapshot((prev) => {
-        if (!prev) return data;
-        const mergeRows = (
-          prevRows: ReadonlyArray<AgyAccountRow>,
-          nextRows: ReadonlyArray<AgyAccountRow>,
-        ) => {
-          const prevByName = new Map(prevRows.map((row) => [row.name, row]));
-          return nextRows.map((row) => {
-            const existing = prevByName.get(row.name);
-            if (!existing || row.groups.length > 0 || row.error) return row;
-            return {
-              ...row,
-              groups: existing.groups,
-              error: existing.error,
-              reason: existing.reason,
-            };
-          });
-        };
-        const nextShared =
-          data.shared_quota && data.shared_quota.groups.length > 0
-            ? data.shared_quota
-            : prev.shared_quota;
-        return {
-          ...data,
-          accounts: {
-            google: mergeRows(prev.accounts.google, data.accounts.google),
-            codex: mergeRows(prev.accounts.codex, data.accounts.codex),
-          },
-          ...(nextShared ? { shared_quota: nextShared } : {}),
-        };
-      });
+      setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data));
       setConfirmRemoveKey(null);
       setNotice(gt`Removed account ${profile}.`);
       void refreshLimits();
@@ -335,7 +337,7 @@ export function AgyHarnessControl() {
         method: "POST",
         body: patch,
       });
-      setSnapshot(data);
+      setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data));
       if (patch.resetCooldowns) {
         setNotice(gt`Cleared all rate-limit cooldowns.`);
       }
