@@ -1,5 +1,6 @@
 import { T, useGT, Var } from "gt-react";
 import {
+  AlertTriangleIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
@@ -9,6 +10,7 @@ import {
   PlugZapIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  Trash2Icon,
   UsersIcon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -37,6 +39,24 @@ interface AgyQuotaBucket {
 interface AgyQuotaGroup {
   readonly label: string;
   readonly buckets: ReadonlyArray<AgyQuotaBucket>;
+}
+
+interface AgySharedQuotaBucket {
+  readonly label: string;
+  readonly avg: number;
+  readonly sum: number;
+  readonly count: number;
+}
+
+interface AgySharedQuotaGroup {
+  readonly label: string;
+  readonly buckets: ReadonlyArray<AgySharedQuotaBucket>;
+}
+
+interface AgySharedQuota {
+  readonly ready: number;
+  readonly total: number;
+  readonly groups: ReadonlyArray<AgySharedQuotaGroup>;
 }
 
 interface AgyCooldownInfo {
@@ -71,6 +91,7 @@ interface AgySnapshot {
     readonly google: ReadonlyArray<string>;
     readonly codex: ReadonlyArray<string>;
   };
+  readonly shared_quota?: AgySharedQuota;
   readonly accounts: {
     readonly google: ReadonlyArray<AgyAccountRow>;
     readonly codex: ReadonlyArray<AgyAccountRow>;
@@ -80,6 +101,10 @@ interface AgySnapshot {
   readonly provider_registered?: boolean;
   readonly provider_instance_id?: string;
   readonly studio_synced?: boolean;
+  readonly removed?: {
+    readonly profile: string;
+    readonly provider: "google" | "codex";
+  };
 }
 
 type AgyTab = "limits" | "accounts" | "drain";
@@ -151,6 +176,7 @@ export function AgyHarnessControl() {
   const [loading, setLoading] = useState(false);
   const [refreshingLimits, setRefreshingLimits] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmRemoveKey, setConfirmRemoveKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncStudio, setSyncStudio] = useState(false);
@@ -191,6 +217,7 @@ export function AgyHarnessControl() {
 
   const handleOpenDialog = () => {
     setOpen(true);
+    setConfirmRemoveKey(null);
     void refreshLimits();
   };
 
@@ -212,6 +239,59 @@ export function AgyHarnessControl() {
           ? gt`Active account switched to ${profile} (synced to Android Studio).`
           : gt`Active account switched to ${profile}.`,
       );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+    setBusyAction(null);
+  };
+
+  const handleRemoveAccount = async (provider: "google" | "codex", profile: string) => {
+    setBusyAction(`remove:${provider}:${profile}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(
+        primaryEnvironmentId,
+        "/api/agy/account/remove",
+        {
+          method: "POST",
+          body: { profile, provider },
+        },
+      );
+      setSnapshot((prev) => {
+        if (!prev) return data;
+        const mergeRows = (
+          prevRows: ReadonlyArray<AgyAccountRow>,
+          nextRows: ReadonlyArray<AgyAccountRow>,
+        ) => {
+          const prevByName = new Map(prevRows.map((row) => [row.name, row]));
+          return nextRows.map((row) => {
+            const existing = prevByName.get(row.name);
+            if (!existing || row.groups.length > 0 || row.error) return row;
+            return {
+              ...row,
+              groups: existing.groups,
+              error: existing.error,
+              reason: existing.reason,
+            };
+          });
+        };
+        const nextShared =
+          data.shared_quota && data.shared_quota.groups.length > 0
+            ? data.shared_quota
+            : prev.shared_quota;
+        return {
+          ...data,
+          accounts: {
+            google: mergeRows(prev.accounts.google, data.accounts.google),
+            codex: mergeRows(prev.accounts.codex, data.accounts.codex),
+          },
+          ...(nextShared ? { shared_quota: nextShared } : {}),
+        };
+      });
+      setConfirmRemoveKey(null);
+      setNotice(gt`Removed account ${profile}.`);
+      void refreshLimits();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -424,6 +504,72 @@ export function AgyHarnessControl() {
 
               {tab === "limits" ? (
                 <div className="space-y-4">
+                  {snapshot?.shared_quota && snapshot.shared_quota.groups.length > 0 ? (
+                    <div className="rounded-lg border border-primary/25 bg-primary/5 p-3">
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <GaugeIcon className="size-3.5 text-primary" />
+                          <span className="text-xs font-semibold text-foreground">
+                            <T>Shared Total</T>
+                          </span>
+                        </div>
+                        <Badge size="sm" variant="secondary">
+                          {snapshot.shared_quota.ready === snapshot.shared_quota.total ? (
+                            <T>
+                              <Var>{snapshot.shared_quota.ready}</Var> accounts
+                            </T>
+                          ) : (
+                            <T>
+                              <Var>{snapshot.shared_quota.ready}</Var>/
+                              <Var>{snapshot.shared_quota.total}</Var> accounts ready
+                            </T>
+                          )}
+                        </Badge>
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {snapshot.shared_quota.groups.map((group) => (
+                          <div
+                            key={`shared:${group.label}`}
+                            className="rounded-md border border-border/50 bg-background/70 p-2.5 text-xs"
+                          >
+                            <div className="mb-1.5 font-medium text-foreground">{group.label}</div>
+                            <div className="space-y-1.5">
+                              {group.buckets.map((bucket) => {
+                                const pct = Math.max(0, Math.min(100, bucket.avg * 100));
+                                return (
+                                  <div key={`shared:${group.label}:${bucket.label}`}>
+                                    <div className="mb-0.5 flex items-center justify-between gap-2 text-2xs">
+                                      <span className="truncate text-muted-foreground">
+                                        {bucket.label || group.label}
+                                      </span>
+                                      <span className="shrink-0 font-mono">
+                                        <span className={pctTextColor(pct)}>
+                                          {Math.round(pct)}%
+                                        </span>
+                                        <span className="ml-1.5 text-muted-foreground">
+                                          {bucket.sum.toFixed(2)} / {bucket.count}
+                                        </span>
+                                      </span>
+                                    </div>
+                                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                                      <div
+                                        className={cn(
+                                          "h-full rounded-full transition-all",
+                                          pctBarColor(pct),
+                                        )}
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
                   {accountSections.map(({ key, title }) => {
                     const rows = snapshot?.accounts[key] ?? [];
                     if (rows.length === 0) return null;
@@ -433,10 +579,19 @@ export function AgyHarnessControl() {
                         <div className="space-y-2">
                           {rows.map((row) => {
                             const cooldownEntries = Object.entries(row.cooldowns);
+                            const rowKey = `${key}:${row.name}`;
+                            const isConfirming = confirmRemoveKey === rowKey;
+                            const isRemoving = busyAction === `remove:${rowKey}`;
+                            const hasError = Boolean(row.error);
                             return (
                               <div
-                                key={`${key}:${row.name}`}
-                                className="rounded-lg border border-border/70 bg-card/50 p-3"
+                                key={rowKey}
+                                className={cn(
+                                  "rounded-lg border p-3",
+                                  hasError
+                                    ? "border-destructive/40 bg-destructive/5"
+                                    : "border-border/70 bg-card/50",
+                                )}
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="flex min-w-0 items-center gap-2">
@@ -454,6 +609,12 @@ export function AgyHarnessControl() {
                                     {row.tier ? (
                                       <Badge size="sm" variant="secondary">
                                         {row.tier}
+                                      </Badge>
+                                    ) : null}
+                                    {hasError ? (
+                                      <Badge size="sm" variant="destructive">
+                                        <AlertTriangleIcon className="mr-1 size-3" />
+                                        <T>Not working</T>
                                       </Badge>
                                     ) : null}
                                   </div>
@@ -474,6 +635,42 @@ export function AgyHarnessControl() {
                                         </T>
                                       </Badge>
                                     ))}
+                                    {isConfirming ? (
+                                      <div className="flex items-center gap-1">
+                                        <Button
+                                          size="xs"
+                                          variant="destructive"
+                                          disabled={busyAction !== null}
+                                          onClick={() => void handleRemoveAccount(key, row.name)}
+                                        >
+                                          <span>{isRemoving ? gt`Removing…` : gt`Confirm`}</span>
+                                        </Button>
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          disabled={busyAction !== null}
+                                          onClick={() => setConfirmRemoveKey(null)}
+                                        >
+                                          <T>Cancel</T>
+                                        </Button>
+                                      </div>
+                                    ) : (
+                                      <Button
+                                        size={hasError ? "xs" : "icon-xs"}
+                                        variant={hasError ? "destructive-outline" : "ghost"}
+                                        disabled={busyAction !== null}
+                                        onClick={() => setConfirmRemoveKey(rowKey)}
+                                        aria-label={gt`Remove account ${row.name}`}
+                                        title={gt`Remove account ${row.name}`}
+                                      >
+                                        <Trash2Icon className="size-3.5" />
+                                        {hasError ? (
+                                          <span>
+                                            <T>Remove</T>
+                                          </span>
+                                        ) : null}
+                                      </Button>
+                                    )}
                                   </div>
                                 </div>
 
@@ -557,61 +754,132 @@ export function AgyHarnessControl() {
                     />
                   </div>
 
-                  <div className="space-y-2">
-                    {(snapshot?.accounts.google ?? []).map((row) => {
-                      const isActive = row.active_for.length > 0;
-                      const minPct = lowestAccountPct(row);
-                      return (
-                        <div
-                          key={row.name}
-                          className={cn(
-                            "flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3",
-                            isActive
-                              ? "border-success/50 bg-success/5"
-                              : "border-border/70 bg-card/50",
-                          )}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="text-sm font-medium">{row.name}</span>
-                              {minPct !== null ? (
-                                <span
-                                  className={cn(
-                                    "font-mono text-xs font-medium",
-                                    pctTextColor(minPct),
+                  {accountSections.map(({ key, title }) => {
+                    const rows = snapshot?.accounts[key] ?? [];
+                    if (rows.length === 0) return null;
+                    return (
+                      <div key={`acct:${key}`} className="space-y-2">
+                        <div className="text-xs font-semibold text-muted-foreground">{title}</div>
+                        <div className="space-y-2">
+                          {rows.map((row) => {
+                            const isActive = row.active_for.length > 0;
+                            const minPct = lowestAccountPct(row);
+                            const rowKey = `${key}:${row.name}`;
+                            const isConfirming = confirmRemoveKey === rowKey;
+                            const isRemoving = busyAction === `remove:${rowKey}`;
+                            const hasError = Boolean(row.error);
+                            return (
+                              <div
+                                key={rowKey}
+                                className={cn(
+                                  "flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3",
+                                  hasError
+                                    ? "border-destructive/40 bg-destructive/5"
+                                    : isActive
+                                      ? "border-success/50 bg-success/5"
+                                      : "border-border/70 bg-card/50",
+                                )}
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-medium">{row.name}</span>
+                                    {minPct !== null ? (
+                                      <span
+                                        className={cn(
+                                          "font-mono text-xs font-medium",
+                                          pctTextColor(minPct),
+                                        )}
+                                      >
+                                        <T>
+                                          <Var>{Math.round(minPct)}</Var>% min
+                                        </T>
+                                      </span>
+                                    ) : null}
+                                    {isActive ? (
+                                      <Badge size="sm" variant="default">
+                                        <T>Active</T>
+                                      </Badge>
+                                    ) : null}
+                                    {hasError ? (
+                                      <Badge size="sm" variant="destructive">
+                                        <T>Not working</T>
+                                      </Badge>
+                                    ) : null}
+                                  </div>
+                                  <div className="truncate text-xs text-muted-foreground">
+                                    {row.email ||
+                                      (key === "google"
+                                        ? gt`Google Antigravity account`
+                                        : gt`ChatGPT / Codex account`)}
+                                    {row.tier ? ` · ${row.tier}` : ""}
+                                  </div>
+                                  {row.error ? (
+                                    <div className="mt-1 text-2xs text-destructive">
+                                      {row.error}
+                                    </div>
+                                  ) : null}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  {!hasError ? (
+                                    <Button
+                                      size="sm"
+                                      variant={isActive ? "secondary" : "default"}
+                                      disabled={busyAction !== null}
+                                      onClick={() =>
+                                        void handleSwitchAccount(
+                                          row.name,
+                                          key === "google" ? "all" : "gpt",
+                                        )
+                                      }
+                                    >
+                                      {isActive ? <CheckIcon className="size-3.5" /> : null}
+                                      <span>{isActive ? gt`Re-apply` : gt`Use account`}</span>
+                                    </Button>
+                                  ) : null}
+                                  {isConfirming ? (
+                                    <div className="flex items-center gap-1">
+                                      <Button
+                                        size="sm"
+                                        variant="destructive"
+                                        disabled={busyAction !== null}
+                                        onClick={() => void handleRemoveAccount(key, row.name)}
+                                      >
+                                        <span>{isRemoving ? gt`Removing…` : gt`Confirm`}</span>
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        disabled={busyAction !== null}
+                                        onClick={() => setConfirmRemoveKey(null)}
+                                      >
+                                        <T>Cancel</T>
+                                      </Button>
+                                    </div>
+                                  ) : (
+                                    <Button
+                                      size={hasError ? "sm" : "icon-sm"}
+                                      variant={hasError ? "destructive-outline" : "ghost"}
+                                      disabled={busyAction !== null}
+                                      onClick={() => setConfirmRemoveKey(rowKey)}
+                                      aria-label={gt`Remove account ${row.name}`}
+                                      title={gt`Remove account ${row.name}`}
+                                    >
+                                      <Trash2Icon className="size-3.5" />
+                                      {hasError ? (
+                                        <span>
+                                          <T>Remove</T>
+                                        </span>
+                                      ) : null}
+                                    </Button>
                                   )}
-                                >
-                                  <T>
-                                    <Var>{Math.round(minPct)}</Var>% min
-                                  </T>
-                                </span>
-                              ) : null}
-                              {isActive ? (
-                                <Badge size="sm" variant="default">
-                                  <T>Active</T>
-                                </Badge>
-                              ) : null}
-                            </div>
-                            <div className="truncate text-xs text-muted-foreground">
-                              {row.email || gt`Google Antigravity account`}
-                              {row.tier ? ` · ${row.tier}` : ""}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <Button
-                              size="sm"
-                              variant={isActive ? "secondary" : "default"}
-                              disabled={busyAction !== null}
-                              onClick={() => void handleSwitchAccount(row.name, "all")}
-                            >
-                              {isActive ? <CheckIcon className="size-3.5" /> : null}
-                              <span>{isActive ? gt`Re-apply` : gt`Use account`}</span>
-                            </Button>
-                          </div>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
-                      );
-                    })}
-                  </div>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : null}
 

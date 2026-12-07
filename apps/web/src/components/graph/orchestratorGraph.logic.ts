@@ -19,7 +19,7 @@ import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/mod
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
 
-export type GraphEdgeKind = "delegated" | "fork" | "sideChat" | "workflow";
+export type GraphEdgeKind = "delegated" | "subagent" | "fork" | "sideChat" | "workflow";
 
 export type ModelFamilyId =
   | "gemini-neon"
@@ -28,6 +28,22 @@ export type ModelFamilyId =
   | "openai"
   | "claude"
   | "other";
+
+export interface GraphNativeSubagent {
+  readonly id: string;
+  readonly environmentId: EnvironmentId;
+  readonly parentThreadId: ThreadId;
+  readonly title: string;
+  readonly role: string;
+  readonly typeName: string | null;
+  readonly model: string | null;
+  readonly status: string;
+  readonly promptPreview: string | null;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+  readonly updatedAt: string;
+  readonly source: "projection" | "tool_call";
+}
 
 export interface OrchestratorGraphNode {
   readonly id: string;
@@ -54,6 +70,9 @@ export interface OrchestratorGraphNode {
   readonly degree: number;
   readonly isOrchestrator: boolean;
   readonly isActive: boolean;
+  readonly isNativeSubagent: boolean;
+  readonly subagentType: string | null;
+  readonly promptPreview: string | null;
   readonly status: string;
   readonly runningSubagentCount: number;
   readonly radius: number;
@@ -346,6 +365,7 @@ export function computeNodeRadius(input: {
   }
   if (
     input.edgeKindFromParent === "delegated" ||
+    input.edgeKindFromParent === "subagent" ||
     input.edgeKindFromParent === "workflow" ||
     input.edgeKindFromParent === "sideChat"
   ) {
@@ -413,8 +433,21 @@ function resolveModelLabel(provider: ServerProvider | undefined, modelSlug: stri
   return formatModelSlugName(modelSlug);
 }
 
+function resolveNativeSubagentModelSlug(rawModel: string | null, parentModelSlug: string): string {
+  const trimmed = rawModel?.trim() ?? "";
+  if (!trimmed || trimmed.toLowerCase() === "inherit") {
+    return parentModelSlug;
+  }
+  const low = trimmed.toLowerCase();
+  if (low === "flash") return "gemini-flash";
+  if (low === "flash_lite" || low === "flash-lite") return "gemini-flash-lite";
+  if (low === "pro") return "gemini-pro";
+  return trimmed;
+}
+
 export function buildOrchestratorGraph(input: {
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly nativeSubagents?: ReadonlyArray<GraphNativeSubagent>;
   readonly projects?: ReadonlyArray<EnvironmentProject>;
   readonly providersByEnvironment?: ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>;
   readonly filters?: OrchestratorGraphFilters;
@@ -444,13 +477,26 @@ export function buildOrchestratorGraph(input: {
     }
   }
 
-  interface CandidateEntry {
+  interface ThreadCandidateEntry {
+    readonly kind: "thread";
     readonly id: string;
     readonly thread: EnvironmentThreadShell;
     readonly projectKey: string;
     readonly parentLink: ParentLinkResolution | null;
   }
 
+  interface NativeSubagentCandidateEntry {
+    readonly kind: "nativeSubagent";
+    readonly id: string;
+    readonly subagent: GraphNativeSubagent;
+    readonly parentThread: EnvironmentThreadShell;
+    readonly parentId: string;
+    readonly projectKey: string;
+  }
+
+  type CandidateEntry = ThreadCandidateEntry | NativeSubagentCandidateEntry;
+
+  const threadCandidates = new Map<string, ThreadCandidateEntry>();
   const candidates = new Map<string, CandidateEntry>();
 
   for (const thread of input.threads) {
@@ -469,11 +515,35 @@ export function buildOrchestratorGraph(input: {
     }
 
     const id = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    candidates.set(id, {
+    const entry: ThreadCandidateEntry = {
+      kind: "thread",
       id,
       thread,
       projectKey,
       parentLink,
+    };
+    threadCandidates.set(id, entry);
+    candidates.set(id, entry);
+  }
+
+  // Attach native subagents (e.g., Antigravity invoke_subagent, Claude Agent, Codex spawn_agent)
+  for (const subagent of input.nativeSubagents ?? []) {
+    const parentId = scopedThreadKey(
+      scopeThreadRef(subagent.environmentId, subagent.parentThreadId),
+    );
+    const parentEntry = threadCandidates.get(parentId);
+    if (!parentEntry) continue;
+
+    const id = `native-subagent:${parentId}:${subagent.id}`;
+    if (candidates.has(id)) continue;
+
+    candidates.set(id, {
+      kind: "nativeSubagent",
+      id,
+      subagent,
+      parentThread: parentEntry.thread,
+      parentId,
+      projectKey: parentEntry.projectKey,
     });
   }
 
@@ -482,6 +552,25 @@ export function buildOrchestratorGraph(input: {
   const candidateDegreeMap = new Map<string, number>();
 
   for (const entry of candidates.values()) {
+    if (entry.kind === "nativeSubagent") {
+      candidateEdges.push({
+        id: `${entry.parentId}->${entry.id}`,
+        sourceId: entry.parentId,
+        targetId: entry.id,
+        kind: "subagent",
+        crossEnvironment: false,
+      });
+      const list = candidateChildrenMap.get(entry.parentId);
+      if (list) {
+        list.push(entry.id);
+      } else {
+        candidateChildrenMap.set(entry.parentId, [entry.id]);
+      }
+      candidateDegreeMap.set(entry.parentId, (candidateDegreeMap.get(entry.parentId) ?? 0) + 1);
+      candidateDegreeMap.set(entry.id, (candidateDegreeMap.get(entry.id) ?? 0) + 1);
+      continue;
+    }
+
     const link = entry.parentLink;
     if (!link || link.parentId === entry.id || !candidates.has(link.parentId)) {
       continue;
@@ -509,33 +598,50 @@ export function buildOrchestratorGraph(input: {
     if (orchestratedOnly && (candidateDegreeMap.get(entry.id) ?? 0) === 0) {
       continue;
     }
+
+    const thread = entry.kind === "thread" ? entry.thread : entry.parentThread;
     const provider = providerByEnvAndInstance.get(
-      `${entry.thread.environmentId}:${entry.thread.modelSelection.instanceId}`,
+      `${thread.environmentId}:${thread.modelSelection.instanceId}`,
     );
-    const modelSlug = entry.thread.modelSelection.model;
+    const modelSlug =
+      entry.kind === "thread"
+        ? thread.modelSelection.model
+        : resolveNativeSubagentModelSlug(entry.subagent.model, thread.modelSelection.model);
     const modelLabel = resolveModelLabel(provider, modelSlug);
     const driver = provider?.driver ?? null;
     const providerName =
-      provider?.displayName ??
-      fallbackProviderLabel(entry.thread.modelSelection.instanceId, driver);
+      provider?.displayName ?? fallbackProviderLabel(thread.modelSelection.instanceId, driver);
     const palette = resolveNodeVisualPalette({
       modelSlug,
-      providerInstanceId: entry.thread.modelSelection.instanceId,
+      providerInstanceId: thread.modelSelection.instanceId,
       driver,
     });
     const projectName = projectNameByKey.get(entry.projectKey) ?? m(msg("Project"));
 
     if (searchQuery.length > 0) {
-      const haystack = [
-        entry.thread.title,
-        modelSlug,
-        modelLabel,
-        providerName,
-        palette.familyLabel,
-        projectName,
-      ]
-        .join(" ")
-        .toLowerCase();
+      const haystackParts =
+        entry.kind === "thread"
+          ? [
+              entry.thread.title,
+              modelSlug,
+              modelLabel,
+              providerName,
+              palette.familyLabel,
+              projectName,
+            ]
+          : [
+              entry.subagent.title,
+              entry.subagent.role,
+              entry.subagent.typeName ?? "",
+              entry.subagent.promptPreview ?? "",
+              entry.parentThread.title,
+              modelSlug,
+              modelLabel,
+              providerName,
+              palette.familyLabel,
+              projectName,
+            ];
+      const haystack = haystackParts.join(" ").toLowerCase();
       if (!haystack.includes(searchQuery)) {
         continue;
       }
@@ -568,11 +674,15 @@ export function buildOrchestratorGraph(input: {
 
   for (const id of survivingIds) {
     const entry = candidates.get(id)!;
-    const { thread, projectKey, parentLink } = entry;
+    const thread = entry.kind === "thread" ? entry.thread : entry.parentThread;
+    const projectKey = entry.projectKey;
     const provider = providerByEnvAndInstance.get(
       `${thread.environmentId}:${thread.modelSelection.instanceId}`,
     );
-    const modelSlug = thread.modelSelection.model;
+    const modelSlug =
+      entry.kind === "thread"
+        ? thread.modelSelection.model
+        : resolveNativeSubagentModelSlug(entry.subagent.model, thread.modelSelection.model);
     const modelLabel = resolveModelLabel(provider, modelSlug);
     const driver = provider?.driver ?? null;
     const providerName =
@@ -588,15 +698,32 @@ export function buildOrchestratorGraph(input: {
     const degree = childCount + (inDegreeMap.get(id) ?? 0);
     const parentEdge = parentEdgeByChild.get(id);
     const parentEntry = parentEdge ? candidates.get(parentEdge.sourceId) : undefined;
-    const edgeKindFromParent = parentEdge?.kind ?? parentLink?.edgeKind ?? null;
-    const isActive = isThreadShellActive(thread);
+    const edgeKindFromParent =
+      parentEdge?.kind ??
+      (entry.kind === "thread" ? (entry.parentLink?.edgeKind ?? null) : "subagent");
+    const isActive =
+      entry.kind === "thread"
+        ? isThreadShellActive(entry.thread)
+        : ACTIVE_RUN_STATUSES.has(entry.subagent.status);
     const isOrchestrator = childCount > 0;
     const radius = computeNodeRadius({
       childCount,
       descendantCount,
       edgeKindFromParent,
     });
-    const status = thread.runtime?.status ?? thread.source.status ?? "idle";
+    const status =
+      entry.kind === "thread"
+        ? (entry.thread.runtime?.status ?? entry.thread.source.status ?? "idle")
+        : entry.subagent.status || "completed";
+
+    const parentTitle =
+      parentEntry?.kind === "thread"
+        ? parentEntry.thread.title
+        : parentEntry?.kind === "nativeSubagent"
+          ? parentEntry.subagent.title
+          : entry.kind === "thread"
+            ? (entry.parentLink?.parentTitleHint ?? null)
+            : entry.parentThread.title;
 
     const node: OrchestratorGraphNode = {
       id,
@@ -605,7 +732,7 @@ export function buildOrchestratorGraph(input: {
       projectId: thread.projectId,
       projectKey,
       projectName: projectNameByKey.get(projectKey) ?? m(msg("Project")),
-      title: thread.title,
+      title: entry.kind === "thread" ? entry.thread.title : entry.subagent.title,
       modelSlug,
       modelLabel,
       providerInstanceId: thread.modelSelection.instanceId,
@@ -616,18 +743,21 @@ export function buildOrchestratorGraph(input: {
       family: palette.family,
       familyLabel: palette.familyLabel,
       parentId: parentEdge?.sourceId ?? null,
-      parentTitle: parentEntry?.thread.title ?? parentLink?.parentTitleHint ?? null,
+      parentTitle,
       edgeKindFromParent,
       childCount,
       descendantCount,
       degree,
       isOrchestrator,
       isActive,
+      isNativeSubagent: entry.kind === "nativeSubagent",
+      subagentType: entry.kind === "nativeSubagent" ? entry.subagent.typeName : null,
+      promptPreview: entry.kind === "nativeSubagent" ? entry.subagent.promptPreview : null,
       status,
-      runningSubagentCount: thread.runningSubagentCount ?? 0,
+      runningSubagentCount: entry.kind === "thread" ? (entry.thread.runningSubagentCount ?? 0) : 0,
       radius,
       archived: thread.archivedAt !== null,
-      updatedAt: thread.updatedAt,
+      updatedAt: entry.kind === "thread" ? entry.thread.updatedAt : entry.subagent.updatedAt,
     };
     nodes.push(node);
     nodeById.set(id, node);
@@ -890,7 +1020,10 @@ export function stepForceLayout(
     const uy = dy / dist;
 
     const isOrbitLink =
-      edge.kind === "delegated" || edge.kind === "workflow" || edge.kind === "sideChat";
+      edge.kind === "delegated" ||
+      edge.kind === "subagent" ||
+      edge.kind === "workflow" ||
+      edge.kind === "sideChat";
     const desiredDist = isOrbitLink
       ? linkDistance * 0.68 + source.radius + target.radius
       : linkDistance * 1.15 + source.radius + target.radius;

@@ -3,6 +3,7 @@ import {
   scopedProjectKey,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { T, Var, useGT } from "gt-react";
 import {
@@ -22,7 +23,8 @@ import { isElectron } from "~/env";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { useProjects, useThreadShells } from "../../state/entities";
-import { useEnvironmentProviders } from "../../state/environments";
+import { useEnvironmentProviders, usePrimaryEnvironmentId } from "../../state/environments";
+import { readPreparedConnection, usePreparedConnection } from "../../state/session";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../workspaceTitlebar";
 import { useNavigateToMainApp } from "../sidebar/mainAppLocation";
@@ -37,6 +39,7 @@ import {
   createInitialGraphPositions,
   stepForceLayout,
   type GraphEdgeKind,
+  type GraphNativeSubagent,
   type GraphSimulationNode,
   type OrchestratorGraphNode,
 } from "./orchestratorGraph.logic";
@@ -140,6 +143,50 @@ function computeFitCamera(
   };
 }
 
+interface ServerGraphSubagentPayload {
+  readonly id: string;
+  readonly parentThreadId: string;
+  readonly title: string;
+  readonly role: string;
+  readonly typeName: string | null;
+  readonly model: string | null;
+  readonly status: string;
+  readonly promptPreview: string | null;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+  readonly updatedAt: string;
+  readonly source: "projection" | "tool_call";
+}
+
+async function fetchNativeSubagentsForEnvironment(
+  environmentId: EnvironmentId,
+): Promise<ReadonlyArray<GraphNativeSubagent>> {
+  const prepared = readPreparedConnection(environmentId);
+  if (!prepared) return [];
+  const baseUrl = prepared.httpBaseUrl ? prepared.httpBaseUrl.replace(/\/+$/, "") : "";
+  const headers: Record<string, string> = {};
+  if (prepared.httpAuthorization?._tag === "Bearer") {
+    headers.authorization = `Bearer ${prepared.httpAuthorization.token}`;
+  } else if (prepared.httpAuthorization?._tag === "Dpop") {
+    headers.authorization = `Bearer ${prepared.httpAuthorization.accessToken}`;
+  }
+  const response = await fetch(`${baseUrl}/api/agy/graph/subagents`, {
+    method: "GET",
+    credentials: "include",
+    headers,
+  });
+  if (!response.ok) return [];
+  const data = (await response.json().catch(() => null)) as {
+    readonly subagents?: ReadonlyArray<ServerGraphSubagentPayload>;
+  } | null;
+  if (!data || !Array.isArray(data.subagents)) return [];
+  return data.subagents.map((item) => ({
+    ...item,
+    environmentId,
+    parentThreadId: item.parentThreadId as ThreadId,
+  }));
+}
+
 export function OrchestratorGraphPage() {
   const gt = useGT();
   const navigate = useNavigate();
@@ -147,6 +194,9 @@ export function OrchestratorGraphPage() {
   const threads = useThreadShells();
   const projects = useProjects();
   const providersByEnvironment = useEnvironmentProviders();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const preparedPrimaryConnection = usePreparedConnection(primaryEnvironmentId);
+  const primaryConnectionReady = preparedPrimaryConnection._tag === "Some";
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -158,6 +208,45 @@ export function OrchestratorGraphPage() {
   const [physics, setPhysics] = useState<PhysicsSettings>(DEFAULT_PHYSICS);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [cursorMode, setCursorMode] = useState<"grab" | "grabbing" | "pointer">("grab");
+  const [nativeSubagents, setNativeSubagents] = useState<ReadonlyArray<GraphNativeSubagent>>([]);
+
+  const loadNativeSubagents = useEffectEvent(async () => {
+    const ids = new Set<EnvironmentId>();
+    if (primaryEnvironmentId !== null) ids.add(primaryEnvironmentId);
+    for (const thread of threads) {
+      ids.add(thread.environmentId);
+    }
+    const envIds = [...ids];
+    if (envIds.length === 0) return;
+    const batches = await Promise.all(
+      envIds.map((envId) => fetchNativeSubagentsForEnvironment(envId).catch(() => [])),
+    );
+    setNativeSubagents(batches.flat());
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads native subagents (e.g. Antigravity invoke_subagent) from connected environments for the graph view
+  useEffect(() => {
+    if (!primaryConnectionReady && threads.length === 0) return;
+    let cancelled = false;
+    const ids = new Set<EnvironmentId>();
+    if (primaryEnvironmentId !== null) ids.add(primaryEnvironmentId);
+    for (const thread of threads) {
+      ids.add(thread.environmentId);
+    }
+    const envIds = [...ids];
+    if (envIds.length === 0) return;
+
+    void Promise.all(
+      envIds.map((envId) => fetchNativeSubagentsForEnvironment(envId).catch(() => [])),
+    ).then((batches) => {
+      if (cancelled) return;
+      setNativeSubagents(batches.flat());
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [primaryConnectionReady, primaryEnvironmentId, threads]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -191,6 +280,7 @@ export function OrchestratorGraphPage() {
 
   const graph = buildOrchestratorGraph({
     threads,
+    nativeSubagents,
     projects,
     providersByEnvironment,
     filters: {
@@ -321,6 +411,7 @@ export function OrchestratorGraphPage() {
 
   const reheatPhysics = () => {
     alphaRef.current = 1;
+    void loadNativeSubagents();
   };
 
   const zoomBy = (factor: number, anchorClient?: { x: number; y: number }) => {
@@ -605,24 +696,30 @@ export function OrchestratorGraphPage() {
             ctx.globalAlpha = isDimmed ? 0.14 : isHovered ? 1 : 0.92;
 
             ctx.font = `600 ${fontSize}px Inter, ui-sans-serif, system-ui, sans-serif`;
-            const modelLine = truncateText(meta.modelLabel, 24);
-            const titleLine = truncateText(meta.title, 26);
+            const primaryLine = truncateText(
+              meta.isNativeSubagent ? meta.title : meta.modelLabel,
+              24,
+            );
+            const secondaryLine = truncateText(
+              meta.isNativeSubagent ? meta.modelLabel : meta.title,
+              26,
+            );
 
             ctx.lineWidth = 3 / Math.max(0.6, cam.scale);
             ctx.strokeStyle = "rgba(17, 18, 24, 0.92)";
-            ctx.strokeText(modelLine, simNode.x, labelY);
+            ctx.strokeText(primaryLine, simNode.x, labelY);
             ctx.fillStyle = isHovered ? "#ffffff" : "rgba(244, 244, 245, 0.94)";
-            ctx.fillText(modelLine, simNode.x, labelY);
+            ctx.fillText(primaryLine, simNode.x, labelY);
 
             if (
-              titleLine &&
+              secondaryLine &&
               (cam.scale >= 0.58 || meta.isOrchestrator || isHovered || isNeighbor)
             ) {
               ctx.font = `400 ${subFontSize}px Inter, ui-sans-serif, system-ui, sans-serif`;
               const titleY = labelY + fontSize * 1.18;
-              ctx.strokeText(titleLine, simNode.x, titleY);
+              ctx.strokeText(secondaryLine, simNode.x, titleY);
               ctx.fillStyle = isHovered ? "rgba(228, 228, 231, 0.95)" : "rgba(161, 161, 170, 0.85)";
-              ctx.fillText(titleLine, simNode.x, titleY);
+              ctx.fillText(secondaryLine, simNode.x, titleY);
             }
 
             ctx.restore();
@@ -801,6 +898,8 @@ export function OrchestratorGraphPage() {
         return gt`Side chat of`;
       case "workflow":
         return gt`Workflow step of`;
+      case "subagent":
+        return gt`Subagent of`;
       case "delegated":
       default:
         return gt`Delegated by`;
@@ -1261,6 +1360,11 @@ export function OrchestratorGraphPage() {
               />
               {hoveredNode.modelLabel}
             </span>
+            {hoveredNode.subagentType ? (
+              <span className="rounded-md border border-info/30 bg-info/10 px-1.5 py-0.5 font-mono text-2xs text-info">
+                {hoveredNode.subagentType}
+              </span>
+            ) : null}
             <span className="rounded-md bg-muted/50 px-1.5 py-0.5 text-2xs text-muted-foreground">
               {hoveredNode.providerName}
             </span>
@@ -1268,6 +1372,12 @@ export function OrchestratorGraphPage() {
               {hoveredNode.projectName}
             </span>
           </div>
+
+          {hoveredNode.promptPreview ? (
+            <p className="mt-2 line-clamp-2 text-2xs leading-relaxed text-muted-foreground">
+              {hoveredNode.promptPreview}
+            </p>
+          ) : null}
 
           {hoveredNode.childCount > 0 || hoveredNode.parentTitle ? (
             <div className="mt-2.5 space-y-1 border-t border-border pt-2 text-2xs text-muted-foreground">
@@ -1295,7 +1405,11 @@ export function OrchestratorGraphPage() {
           ) : null}
 
           <div className="mt-2.5 border-t border-border pt-2 text-2xs font-medium text-info">
-            <T>Click node to open chat</T>
+            {hoveredNode.isNativeSubagent ? (
+              <T>Click node to open parent chat</T>
+            ) : (
+              <T>Click node to open chat</T>
+            )}
           </div>
         </div>
       ) : null}

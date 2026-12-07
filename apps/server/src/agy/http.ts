@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import {
@@ -297,10 +298,336 @@ const ensureProviderRoute = HttpRouter.add(
   }).pipe(Effect.catch((error) => jsonError(error, 502))),
 );
 
+export interface GraphNativeSubagentEntry {
+  readonly id: string;
+  readonly parentThreadId: string;
+  readonly title: string;
+  readonly role: string;
+  readonly typeName: string | null;
+  readonly model: string | null;
+  readonly status: string;
+  readonly promptPreview: string | null;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+  readonly updatedAt: string;
+  readonly source: "projection" | "tool_call";
+}
+
+interface ProjectedSubagentSqlRow {
+  readonly subagent_id: string;
+  readonly thread_id: string;
+  readonly status: string;
+  readonly started_at: string | null;
+  readonly completed_at: string | null;
+  readonly updated_at: string;
+  readonly payload_json: string;
+}
+
+interface DynamicToolSubagentSqlRow {
+  readonly turn_item_id: string;
+  readonly thread_id: string;
+  readonly status: string;
+  readonly updated_at: string;
+  readonly payload_json: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function truncatePreview(value: string | null, maxLen = 180): string | null {
+  if (!value) return null;
+  const collapsed = value.replace(/\s+/g, " ").trim();
+  if (!collapsed) return null;
+  return collapsed.length <= maxLen ? collapsed : `${collapsed.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function normalizeSubagentModel(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "inherit") return null;
+  return trimmed;
+}
+
+function isNativeSubagentTool(title: string | null, toolName: string | null): boolean {
+  const hay = `${title ?? ""} ${toolName ?? ""}`.toLowerCase();
+  return (
+    hay.includes("invoke_subagent") ||
+    hay.includes("start_subagent") ||
+    hay.includes("spawn_agent") ||
+    /\bswarm\b/.test(hay)
+  );
+}
+
+export function extractGraphNativeSubagents(input: {
+  readonly projectedRows: ReadonlyArray<ProjectedSubagentSqlRow>;
+  readonly toolRows: ReadonlyArray<DynamicToolSubagentSqlRow>;
+}): ReadonlyArray<GraphNativeSubagentEntry> {
+  const results: Array<GraphNativeSubagentEntry> = [];
+  const seenKeys = new Set<string>();
+
+  for (const row of input.projectedRows) {
+    let payload: Record<string, unknown> | null = null;
+    try {
+      payload = asRecord(JSON.parse(row.payload_json));
+    } catch {
+      payload = null;
+    }
+    const role =
+      asNonEmptyString(payload?.role) ??
+      asNonEmptyString(payload?.title) ??
+      asNonEmptyString(payload?.name) ??
+      asNonEmptyString(payload?.agentType) ??
+      asNonEmptyString(payload?.subagentType) ??
+      "Subagent";
+    const typeName =
+      asNonEmptyString(payload?.agentType) ??
+      asNonEmptyString(payload?.subagentType) ??
+      asNonEmptyString(payload?.typeName) ??
+      null;
+    const model = normalizeSubagentModel(
+      asNonEmptyString(payload?.model) ?? asNonEmptyString(payload?.modelSlug),
+    );
+    const promptPreview = truncatePreview(
+      asNonEmptyString(payload?.prompt) ??
+        asNonEmptyString(payload?.summary) ??
+        asNonEmptyString(payload?.description),
+    );
+    const entry: GraphNativeSubagentEntry = {
+      id: row.subagent_id,
+      parentThreadId: row.thread_id,
+      title: role,
+      role,
+      typeName,
+      model,
+      status: row.status || "completed",
+      promptPreview,
+      startedAt: row.started_at,
+      completedAt: row.completed_at,
+      updatedAt: row.updated_at,
+      source: "projection",
+    };
+    results.push(entry);
+    seenKeys.add(`${row.thread_id}::${role.toLowerCase()}`);
+    if (typeName) {
+      seenKeys.add(`${row.thread_id}::${typeName.toLowerCase()}`);
+    }
+  }
+
+  for (const row of input.toolRows) {
+    let payload: Record<string, unknown> | null = null;
+    try {
+      payload = asRecord(JSON.parse(row.payload_json));
+    } catch {
+      continue;
+    }
+    if (!payload) continue;
+
+    const title = asNonEmptyString(payload.title);
+    const toolName = asNonEmptyString(payload.toolName);
+    if (!isNativeSubagentTool(title, toolName)) continue;
+
+    const toolInput = asRecord(payload.input);
+    if (!toolInput) continue;
+
+    const startedAt = asNonEmptyString(payload.startedAt);
+    const completedAt = asNonEmptyString(payload.completedAt);
+    const baseStatus = row.status || "completed";
+
+    // Antigravity native `invoke_subagent({ Subagents: [{ Role, TypeName, Model, Prompt }] })`
+    const subagentsList = Array.isArray(toolInput.Subagents)
+      ? toolInput.Subagents
+      : Array.isArray(toolInput.subagents)
+        ? toolInput.subagents
+        : null;
+
+    if (subagentsList && subagentsList.length > 0) {
+      subagentsList.forEach((rawSpec, idx) => {
+        const spec = asRecord(rawSpec);
+        if (!spec) return;
+        const typeName =
+          asNonEmptyString(spec.TypeName) ??
+          asNonEmptyString(spec.type_name) ??
+          asNonEmptyString(spec.typeName) ??
+          null;
+        const role =
+          asNonEmptyString(spec.Role) ??
+          asNonEmptyString(spec.role) ??
+          asNonEmptyString(spec.name) ??
+          typeName ??
+          `Subagent #${idx + 1}`;
+        const dedupKey = `${row.thread_id}::${role.toLowerCase()}`;
+        if (seenKeys.has(dedupKey)) return;
+        seenKeys.add(dedupKey);
+
+        const model = normalizeSubagentModel(
+          asNonEmptyString(spec.Model) ?? asNonEmptyString(spec.model),
+        );
+        const promptPreview = truncatePreview(
+          asNonEmptyString(spec.Prompt) ?? asNonEmptyString(spec.prompt),
+        );
+
+        results.push({
+          id: `${row.turn_item_id}:subagent:${idx}`,
+          parentThreadId: row.thread_id,
+          title: role,
+          role,
+          typeName,
+          model,
+          status: baseStatus,
+          promptPreview,
+          startedAt,
+          completedAt,
+          updatedAt: row.updated_at,
+          source: "tool_call",
+        });
+      });
+      continue;
+    }
+
+    // Single subagent spawn (start_subagent / spawn_agent / swarm action="add")
+    const swarmAction = asNonEmptyString(toolInput.action);
+    if (
+      `${title ?? ""} ${toolName ?? ""}`.toLowerCase().includes("swarm") &&
+      swarmAction &&
+      swarmAction.toLowerCase() !== "add"
+    ) {
+      continue;
+    }
+    const typeName =
+      asNonEmptyString(toolInput.TypeName) ??
+      asNonEmptyString(toolInput.type_name) ??
+      asNonEmptyString(toolInput.subagent_type) ??
+      asNonEmptyString(toolInput.agent_type) ??
+      null;
+    const role =
+      asNonEmptyString(toolInput.Role) ??
+      asNonEmptyString(toolInput.role) ??
+      asNonEmptyString(toolInput.name) ??
+      asNonEmptyString(toolInput.description) ??
+      typeName;
+    if (!role) continue;
+
+    const dedupKey = `${row.thread_id}::${role.toLowerCase()}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    const model = normalizeSubagentModel(
+      asNonEmptyString(toolInput.Model) ?? asNonEmptyString(toolInput.model),
+    );
+    const promptPreview = truncatePreview(
+      asNonEmptyString(toolInput.Prompt) ??
+        asNonEmptyString(toolInput.prompt) ??
+        asNonEmptyString(toolInput.task),
+    );
+
+    results.push({
+      id: `${row.turn_item_id}:subagent:0`,
+      parentThreadId: row.thread_id,
+      title: role,
+      role,
+      typeName,
+      model,
+      status: baseStatus,
+      promptPreview,
+      startedAt,
+      completedAt,
+      updatedAt: row.updated_at,
+      source: "tool_call",
+    });
+  }
+
+  return results;
+}
+
+const removeAccountRoute = HttpRouter.add(
+  "POST",
+  "/api/agy/account/remove",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationOperateScope);
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = (yield* request.json.pipe(Effect.orElseSucceed(() => ({})))) as Record<
+      string,
+      unknown
+    >;
+    const profile = typeof rawBody.profile === "string" ? rawBody.profile.trim() : "";
+    if (!profile) {
+      return yield* HttpServerResponse.json(
+        { error: "Missing profile name" },
+        { status: 400, headers: NO_STORE },
+      );
+    }
+    const provider =
+      rawBody.provider === "google" || rawBody.provider === "codex" ? rawBody.provider : "auto";
+    const data = yield* runAgyT3Command(["remove", profile, "--provider", provider], 15_000);
+    const enriched = yield* enrichWithProviderState(data);
+    return yield* jsonOk(enriched);
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
+const graphSubagentsRoute = HttpRouter.add(
+  "GET",
+  "/api/agy/graph/subagents",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationReadScope);
+    const sql = yield* SqlClient.SqlClient;
+
+    const projectedRows = yield* sql<ProjectedSubagentSqlRow>`
+      SELECT
+        s.subagent_id,
+        s.thread_id,
+        s.status,
+        s.started_at,
+        s.completed_at,
+        s.updated_at,
+        s.payload_json
+      FROM orchestration_v2_projection_subagents AS s
+      JOIN orchestration_v2_projection_threads AS t ON t.thread_id = s.thread_id
+      WHERE t.deleted_at IS NULL
+        AND s.child_thread_id IS NULL
+      ORDER BY s.started_at ASC, s.subagent_id ASC
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ProjectedSubagentSqlRow>));
+
+    const toolRows = yield* sql<DynamicToolSubagentSqlRow>`
+      SELECT
+        i.turn_item_id,
+        i.thread_id,
+        i.status,
+        i.updated_at,
+        i.payload_json
+      FROM orchestration_v2_projection_turn_items AS i
+      JOIN orchestration_v2_projection_threads AS t ON t.thread_id = i.thread_id
+      WHERE t.deleted_at IS NULL
+        AND i.type = 'dynamic_tool'
+        AND (
+          i.payload_json LIKE '%invoke_subagent%'
+          OR i.payload_json LIKE '%start_subagent%'
+          OR i.payload_json LIKE '%spawn_agent%'
+          OR i.payload_json LIKE '%"swarm"%'
+          OR i.payload_json LIKE '%Running swarm%'
+        )
+      ORDER BY i.ordinal ASC
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<DynamicToolSubagentSqlRow>));
+
+    const subagents = extractGraphNativeSubagents({ projectedRows, toolRows });
+    return yield* jsonOk({ subagents });
+  }).pipe(Effect.catch((error) => jsonError(error, 500))),
+);
+
 export const layer = Layer.mergeAll(
   statusRoute,
   limitsRoute,
   switchRoute,
   drainRoute,
+  removeAccountRoute,
+  graphSubagentsRoute,
   ensureProviderRoute,
 );

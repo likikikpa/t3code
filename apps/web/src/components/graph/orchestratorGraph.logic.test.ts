@@ -545,4 +545,118 @@ describe("createInitialGraphPositions and stepForceLayout", () => {
     }
     expect(Math.hypot(nodes[1]!.x - nodes[0]!.x, nodes[1]!.y - nodes[0]!.y)).toBeGreaterThan(0);
   });
+
+  it("attaches native subagents to their parent thread and promotes parent to orchestrator", () => {
+    const promoId = ThreadId.make("b9de4163-2848-4688-9e6a-ca727a1e7d78");
+    const threads = [
+      makeShell({
+        id: promoId,
+        title: "Voxel World TikTok Promo",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("agy-harness"),
+          model: "gemini-4-neon",
+        },
+      }),
+    ];
+
+    const graph = buildOrchestratorGraph({
+      threads,
+      nativeSubagents: [
+        {
+          id: "item-1:subagent:0",
+          environmentId: ENV_LOCAL,
+          parentThreadId: promoId,
+          title: "Viral TikTok Scenarist",
+          role: "Viral TikTok Scenarist",
+          typeName: "tiktok_scenarist",
+          model: null,
+          status: "completed",
+          promptPreview: "Design a viral 9:16 TikTok scenario...",
+          startedAt: "2026-12-07T14:40:31.185Z",
+          completedAt: "2026-12-07T14:40:31.255Z",
+          updatedAt: "2026-12-07T14:40:31.255Z",
+          source: "tool_call",
+        },
+        {
+          id: "item-2:subagent:0",
+          environmentId: ENV_LOCAL,
+          parentThreadId: promoId,
+          title: "Voxel Video & Banner Compositor",
+          role: "Voxel Video & Banner Compositor",
+          typeName: "voxel_video_producer",
+          model: "flash",
+          status: "running",
+          promptPreview: "Build and render the 9:16 vertical voxel video...",
+          startedAt: "2026-12-07T14:50:20.159Z",
+          completedAt: null,
+          updatedAt: "2026-12-07T14:50:20.281Z",
+          source: "tool_call",
+        },
+        {
+          id: "item-2:subagent:1",
+          environmentId: ENV_LOCAL,
+          parentThreadId: promoId,
+          title: "Audio SFX & ElevenLabs Designer",
+          role: "Audio SFX & ElevenLabs Designer",
+          typeName: "audio_sfx_designer",
+          model: null,
+          status: "completed",
+          promptPreview: "Create synchronized soundtrack & SFX...",
+          startedAt: "2026-12-07T14:50:20.159Z",
+          completedAt: "2026-12-07T14:50:20.281Z",
+          updatedAt: "2026-12-07T14:50:20.281Z",
+          source: "tool_call",
+        },
+      ],
+    });
+
+    expect(graph.nodes).toHaveLength(4);
+    expect(graph.edges).toHaveLength(3);
+    expect(graph.stats.orchestrators).toBe(1);
+    expect(graph.stats.activeAgents).toBe(1);
+
+    const parentKey = scopedThreadKey(scopeThreadRef(ENV_LOCAL, promoId));
+    const parent = graph.nodeById.get(parentKey)!;
+    expect(parent.isOrchestrator).toBe(true);
+    expect(parent.childCount).toBe(3);
+    expect(parent.descendantCount).toBe(3);
+    expect(parent.isNativeSubagent).toBe(false);
+
+    const videoSub = graph.nodes.find((node) => node.title === "Voxel Video & Banner Compositor")!;
+    expect(videoSub.isNativeSubagent).toBe(true);
+    expect(videoSub.threadId).toBe(promoId);
+    expect(videoSub.edgeKindFromParent).toBe("subagent");
+    expect(videoSub.family).toBe("gemini-hydrogen");
+    expect(videoSub.isActive).toBe(true);
+    expect(videoSub.subagentType).toBe("voxel_video_producer");
+
+    const scenaristSub = graph.nodes.find((node) => node.title === "Viral TikTok Scenarist")!;
+    expect(scenaristSub.modelSlug).toBe("gemini-4-neon");
+    expect(scenaristSub.family).toBe("gemini-neon");
+
+    // Searching by parent title keeps both parent and native subagents connected
+    const filtered = buildOrchestratorGraph({
+      threads,
+      nativeSubagents: [
+        {
+          id: "item-1:subagent:0",
+          environmentId: ENV_LOCAL,
+          parentThreadId: promoId,
+          title: "Viral TikTok Scenarist",
+          role: "Viral TikTok Scenarist",
+          typeName: "tiktok_scenarist",
+          model: null,
+          status: "completed",
+          promptPreview: "Design a viral 9:16 TikTok scenario...",
+          startedAt: null,
+          completedAt: null,
+          updatedAt: "2026-12-07T14:40:31.255Z",
+          source: "tool_call",
+        },
+      ],
+      filters: { searchQuery: "voxel world", orchestratedOnly: true },
+    });
+    expect(filtered.nodes).toHaveLength(2);
+    expect(filtered.edges).toHaveLength(1);
+  });
 });
