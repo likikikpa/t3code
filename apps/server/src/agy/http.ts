@@ -738,12 +738,256 @@ const graphSubagentsRoute = HttpRouter.add(
   }).pipe(Effect.catch((error) => jsonError(error, 500))),
 );
 
+interface AgyOAuthProfileInfo {
+  readonly name: string;
+  readonly email: string;
+  readonly tier: string;
+}
+
+interface AgyOAuthSession {
+  active: boolean;
+  provider: "google" | "codex";
+  status: "idle" | "waiting_browser" | "done" | "error" | "cancelled";
+  url: string | null;
+  error: string | null;
+  profile: AgyOAuthProfileInfo | null;
+  snapshot: Record<string, unknown> | null;
+  child: NodeChildProcess.ChildProcess | null;
+}
+
+const agyOAuthSession: AgyOAuthSession = {
+  active: false,
+  provider: "google",
+  status: "idle",
+  url: null,
+  error: null,
+  profile: null,
+  snapshot: null,
+  child: null,
+};
+
+function serializeOAuthSession(
+  enrichedSnapshot: Record<string, unknown> | null,
+): Record<string, unknown> {
+  return {
+    active: agyOAuthSession.active,
+    provider: agyOAuthSession.provider,
+    status: agyOAuthSession.status,
+    url: agyOAuthSession.url,
+    error: agyOAuthSession.error,
+    profile: agyOAuthSession.profile,
+    snapshot: enrichedSnapshot,
+  };
+}
+
+function startAgyOAuthLogin(
+  provider: "google" | "codex",
+  name: string | null,
+): Effect.Effect<void, AgyCommandError> {
+  return Effect.callback<void, AgyCommandError>((resume) => {
+    if (agyOAuthSession.active && agyOAuthSession.child && !agyOAuthSession.child.killed) {
+      resume(Effect.void);
+      return;
+    }
+
+    const bin = resolveAgyBinary() ?? "agy";
+    const cliArgs = ["--no-color", "t3", "login", "--provider", provider, "--no-browser"];
+    if (name) {
+      cliArgs.push("--name", name);
+    }
+
+    agyOAuthSession.active = true;
+    agyOAuthSession.provider = provider;
+    agyOAuthSession.status = "waiting_browser";
+    agyOAuthSession.url = null;
+    agyOAuthSession.error = null;
+    agyOAuthSession.profile = null;
+    agyOAuthSession.snapshot = null;
+
+    let settled = false;
+    const settleOk = () => {
+      if (settled) return;
+      settled = true;
+      resume(Effect.void);
+    };
+    const settleErr = (message: string) => {
+      if (settled) return;
+      settled = true;
+      resume(Effect.fail(new AgyCommandError({ message })));
+    };
+
+    const child = NodeChildProcess.spawn(bin, cliArgs, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        NO_COLOR: "1",
+        PYTHONUNBUFFERED: "1",
+      },
+    });
+    agyOAuthSession.child = child;
+
+    let stdoutBuf = "";
+    let stderrBuf = "";
+
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = asRecord(JSON.parse(trimmed));
+      } catch {
+        return;
+      }
+      if (!parsed) return;
+      const event = typeof parsed.event === "string" ? parsed.event : "";
+      if (event === "url") {
+        const authUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+        if (authUrl) {
+          agyOAuthSession.url = authUrl;
+          settleOk();
+        }
+      } else if (event === "done") {
+        const prof = asRecord(parsed.profile);
+        agyOAuthSession.profile = prof
+          ? {
+              name: typeof prof.name === "string" ? prof.name : "",
+              email: typeof prof.email === "string" ? prof.email : "",
+              tier: typeof prof.tier === "string" ? prof.tier : "",
+            }
+          : null;
+        agyOAuthSession.snapshot = asRecord(parsed.snapshot);
+        agyOAuthSession.status = "done";
+        agyOAuthSession.error = null;
+        agyOAuthSession.active = false;
+        settleOk();
+      } else if (event === "error") {
+        const message =
+          typeof parsed.error === "string" && parsed.error.trim()
+            ? parsed.error.trim()
+            : "OAuth login failed";
+        if (agyOAuthSession.status !== "cancelled") {
+          agyOAuthSession.status = "error";
+          agyOAuthSession.error = message;
+        }
+        agyOAuthSession.active = false;
+        settleOk();
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdoutBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      let idx = stdoutBuf.indexOf("\n");
+      while (idx !== -1) {
+        handleLine(stdoutBuf.slice(0, idx));
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        idx = stdoutBuf.indexOf("\n");
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+
+    child.on("error", (err) => {
+      agyOAuthSession.active = false;
+      agyOAuthSession.child = null;
+      if (agyOAuthSession.status !== "cancelled") {
+        agyOAuthSession.status = "error";
+        agyOAuthSession.error = err.message;
+      }
+      settleErr(err.message);
+    });
+
+    child.on("close", (code) => {
+      if (stdoutBuf.trim()) {
+        handleLine(stdoutBuf);
+        stdoutBuf = "";
+      }
+      agyOAuthSession.child = null;
+      agyOAuthSession.active = false;
+      if (agyOAuthSession.status === "waiting_browser") {
+        agyOAuthSession.status = "error";
+        agyOAuthSession.error =
+          stderrBuf.trim() || `agy t3 login exited unexpectedly (code ${String(code ?? "?")})`;
+      }
+      settleOk();
+    });
+  }).pipe(Effect.timeoutOption("8 seconds"), Effect.asVoid);
+}
+
+function cancelActiveOAuthSession(): void {
+  if (agyOAuthSession.child && !agyOAuthSession.child.killed) {
+    agyOAuthSession.status = "cancelled";
+    agyOAuthSession.active = false;
+    agyOAuthSession.error = null;
+    agyOAuthSession.url = null;
+    try {
+      agyOAuthSession.child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    agyOAuthSession.child = null;
+  } else if (agyOAuthSession.active) {
+    agyOAuthSession.status = "cancelled";
+    agyOAuthSession.active = false;
+    agyOAuthSession.url = null;
+  }
+}
+
+const startLoginRoute = HttpRouter.add(
+  "POST",
+  "/api/agy/account/login",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationOperateScope);
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = (yield* request.json.pipe(Effect.orElseSucceed(() => ({})))) as Record<
+      string,
+      unknown
+    >;
+    const provider = rawBody.provider === "codex" ? "codex" : "google";
+    const name =
+      typeof rawBody.name === "string" && rawBody.name.trim().length > 0
+        ? rawBody.name.trim()
+        : null;
+    yield* startAgyOAuthLogin(provider, name);
+    const enrichedSnapshot = agyOAuthSession.snapshot
+      ? yield* enrichWithProviderState(agyOAuthSession.snapshot)
+      : null;
+    return yield* jsonOk(serializeOAuthSession(enrichedSnapshot));
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
+const loginStatusRoute = HttpRouter.add(
+  "GET",
+  "/api/agy/account/login",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationReadScope);
+    const enrichedSnapshot = agyOAuthSession.snapshot
+      ? yield* enrichWithProviderState(agyOAuthSession.snapshot)
+      : null;
+    return yield* jsonOk(serializeOAuthSession(enrichedSnapshot));
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
+const cancelLoginRoute = HttpRouter.add(
+  "POST",
+  "/api/agy/account/login/cancel",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationOperateScope);
+    cancelActiveOAuthSession();
+    return yield* jsonOk(serializeOAuthSession(null));
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
 export const layer = Layer.mergeAll(
   statusRoute,
   limitsRoute,
   switchRoute,
   drainRoute,
   removeAccountRoute,
+  startLoginRoute,
+  loginStatusRoute,
+  cancelLoginRoute,
   importCodexRoute,
   graphSubagentsRoute,
   ensureProviderRoute,

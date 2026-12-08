@@ -243,7 +243,9 @@ import {
   ComposerRestingImagePreviews,
 } from "./ComposerAttachmentStrip";
 import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
+import { ComposerContextRing } from "./ComposerContextRing";
 import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
@@ -578,6 +580,8 @@ export interface ChatComposerProps {
   setThreadError: (threadId: ThreadId | null, error: string | null) => void;
   onExpandImage: (preview: ExpandedImagePreview) => void;
   onFileOpen: (attachment: ChatFileAttachment) => void;
+  contextWindow?: ContextWindowSnapshot | null;
+  activeProviderThreadId?: string | null;
 }
 
 const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
@@ -4630,6 +4634,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     {composerControls}
                   </div>
+                  {!dictationTakesFooter ? (
+                    <ComposerContextRing
+                      contextWindow={props.contextWindow ?? null}
+                      threadRef={routeThreadRef}
+                      activeProviderThreadId={props.activeProviderThreadId ?? null}
+                      compact={isComposerPrimaryActionsCompact}
+                    />
+                  ) : null}
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
