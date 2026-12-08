@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { extractGraphNativeSubagents } from "./http.ts";
+import { buildAgyCommandInvocation, extractGraphNativeSubagents } from "./http.ts";
 
 describe("extractGraphNativeSubagents", () => {
   it("extracts Antigravity invoke_subagent batches and deduplicates against projected subagents", () => {
@@ -182,5 +182,73 @@ describe("extractGraphNativeSubagents", () => {
 
     const killedSub = result.find((entry) => entry.role === "Stopped Helper");
     expect(killedSub?.status).toBe("cancelled");
+  });
+});
+
+describe("buildAgyCommandInvocation", () => {
+  it("runs directly on Linux/macOS", () => {
+    expect(
+      buildAgyCommandInvocation({
+        bin: "/home/user/.local/bin/agy",
+        args: ["--no-color", "t3", "status"],
+        platform: "linux",
+      }),
+    ).toEqual({
+      command: "/home/user/.local/bin/agy",
+      args: ["--no-color", "t3", "status"],
+    });
+  });
+
+  it("invokes extensionless agy script via AGY_PYTHON on Windows", () => {
+    expect(
+      buildAgyCommandInvocation({
+        bin: "C:\\Users\\me\\agy-harness\\agy",
+        args: ["acp-bridge"],
+        platform: "win32",
+        env: { AGY_PYTHON: "C:\\Python312\\python.exe" },
+      }),
+    ).toEqual({
+      command: "C:\\Python312\\python.exe",
+      args: ["C:\\Users\\me\\agy-harness\\agy", "acp-bridge"],
+    });
+  });
+
+  it("wraps .cmd shims and bare agy fallback via ComSpec on Windows", () => {
+    expect(
+      buildAgyCommandInvocation({
+        bin: "C:\\Users\\me\\.local\\bin\\agy.cmd",
+        args: ["--no-color", "t3", "status"],
+        platform: "win32",
+        env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+      }),
+    ).toEqual({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", "C:\\Users\\me\\.local\\bin\\agy.cmd", "--no-color", "t3", "status"],
+    });
+
+    expect(
+      buildAgyCommandInvocation({
+        bin: "agy",
+        args: ["status"],
+        platform: "win32",
+        env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+      }),
+    ).toEqual({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", "agy", "status"],
+    });
+  });
+
+  it("invokes .exe binaries directly on Windows", () => {
+    expect(
+      buildAgyCommandInvocation({
+        bin: "C:\\Tools\\agy.exe",
+        args: ["acp-bridge"],
+        platform: "win32",
+      }),
+    ).toEqual({
+      command: "C:\\Tools\\agy.exe",
+      args: ["acp-bridge"],
+    });
   });
 });

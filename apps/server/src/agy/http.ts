@@ -15,6 +15,7 @@ import {
   ProviderInstanceId,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -40,14 +41,74 @@ class AgyCommandError extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
-function resolveAgyBinary(): string | null {
+export interface ResolvedAgyInvocation {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+}
+
+function findExecutableOnPath(
+  names: ReadonlyArray<string>,
+  env: NodeJS.ProcessEnv = process.env,
+  pathDelimiter: string = NodePath.delimiter,
+): string | null {
+  const pathValue = env.PATH ?? env.Path ?? "";
+  if (!pathValue) return null;
+  for (const dir of pathValue.split(pathDelimiter)) {
+    const trimmed = dir.trim().replace(/^"|"$/g, "");
+    if (!trimmed) continue;
+    for (const name of names) {
+      const candidate = NodePath.join(trimmed, name);
+      try {
+        if (NodeFS.existsSync(candidate)) {
+          return candidate;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
+}
+
+function resolveWindowsPython(env: NodeJS.ProcessEnv = process.env): {
+  readonly command: string;
+  readonly prefixArgs: ReadonlyArray<string>;
+} {
+  const envPy = env.AGY_PYTHON?.trim();
+  if (envPy) {
+    return { command: envPy, prefixArgs: [] };
+  }
+  const pyExe = findExecutableOnPath(["python.exe", "python3.exe"], env, ";");
+  if (pyExe) {
+    return { command: pyExe, prefixArgs: [] };
+  }
+  const pyLauncher = findExecutableOnPath(["py.exe"], env, ";");
+  if (pyLauncher) {
+    return { command: pyLauncher, prefixArgs: ["-3"] };
+  }
+  return { command: "python", prefixArgs: [] };
+}
+
+function resolveAgyBinary(
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
+): string | null {
   const envBin = process.env.AGY_BIN?.trim();
-  const candidates = [
-    ...(envBin ? [envBin] : []),
-    NodePath.join(NodeOS.homedir(), ".local", "bin", "agy"),
-    NodePath.join(NodeOS.homedir(), "agy-harness", "agy"),
-    "/usr/local/bin/agy",
-  ];
+  const home = NodeOS.homedir();
+  const candidates =
+    platform === "win32"
+      ? [
+          ...(envBin ? [envBin] : []),
+          NodePath.join(home, "agy-harness", "agy"),
+          NodePath.join(home, ".local", "bin", "agy"),
+          NodePath.join(home, ".local", "bin", "agy.cmd"),
+          NodePath.join(home, "agy-harness", "agy.cmd"),
+        ]
+      : [
+          ...(envBin ? [envBin] : []),
+          NodePath.join(home, ".local", "bin", "agy"),
+          NodePath.join(home, "agy-harness", "agy"),
+          "/usr/local/bin/agy",
+        ];
   for (const candidate of candidates) {
     try {
       if (NodeFS.existsSync(candidate)) {
@@ -60,21 +121,73 @@ function resolveAgyBinary(): string | null {
   return null;
 }
 
+export function buildAgyCommandInvocation(input: {
+  readonly bin: string;
+  readonly args: ReadonlyArray<string>;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+}): ResolvedAgyInvocation {
+  const platform = input.platform ?? HostProcess.Platform.defaultValue();
+  const env = input.env ?? process.env;
+  if (platform !== "win32") {
+    return { command: input.bin, args: [...input.args] };
+  }
+
+  const lower = input.bin.toLowerCase();
+  if (lower.endsWith(".exe")) {
+    return { command: input.bin, args: [...input.args] };
+  }
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+    const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim() || "cmd.exe";
+    return { command: comspec, args: ["/d", "/s", "/c", input.bin, ...input.args] };
+  }
+
+  // Bare command name fallback (`"agy"`) when no file path was resolved: let cmd.exe resolve `agy.cmd` on PATH.
+  if (!input.bin.includes("\\") && !input.bin.includes("/") && !lower.endsWith(".py")) {
+    const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim() || "cmd.exe";
+    return { command: comspec, args: ["/d", "/s", "/c", input.bin, ...input.args] };
+  }
+
+  // Extensionless `agy` Python script (or `.py` file): Windows ignores `#!` shebangs, so invoke Python directly.
+  const py = resolveWindowsPython(env);
+  return { command: py.command, args: [...py.prefixArgs, input.bin, ...input.args] };
+}
+
+function terminateChildProcess(
+  child: NodeChildProcess.ChildProcess,
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
+): void {
+  try {
+    if (platform === "win32") {
+      child.kill();
+    } else {
+      child.kill("SIGTERM");
+    }
+  } catch {
+    // ignore
+  }
+}
+
 function runAgyT3Command(
   args: ReadonlyArray<string>,
   timeoutMs = 30_000,
 ): Effect.Effect<Record<string, unknown>, AgyCommandError> {
   return Effect.callback<Record<string, unknown>, AgyCommandError>((resume) => {
     const bin = resolveAgyBinary() ?? "agy";
-    const child = NodeChildProcess.execFile(
+    const invocation = buildAgyCommandInvocation({
       bin,
-      ["--no-color", "t3", ...args],
+      args: ["--no-color", "t3", ...args],
+    });
+    const child = NodeChildProcess.execFile(
+      invocation.command,
+      [...invocation.args],
       {
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
         env: {
           ...process.env,
           NO_COLOR: "1",
+          PYTHONUTF8: "1",
         },
       },
       (error, stdout, stderr) => {
@@ -105,7 +218,7 @@ function runAgyT3Command(
       },
     );
     return Effect.sync(() => {
-      child.kill("SIGTERM");
+      terminateChildProcess(child);
     });
   });
 }
@@ -277,6 +390,15 @@ const ensureProviderRoute = HttpRouter.add(
       (typeof statusData.agy_bin === "string" && statusData.agy_bin.trim()) ||
       resolveAgyBinary() ||
       "agy";
+    const agyPython =
+      typeof statusData.agy_python === "string" && statusData.agy_python.trim()
+        ? statusData.agy_python.trim()
+        : undefined;
+    const invocation = buildAgyCommandInvocation({
+      bin: resolvedBin,
+      args: ["acp-bridge"],
+      env: agyPython ? { ...process.env, AGY_PYTHON: agyPython } : process.env,
+    });
 
     yield* settingsService.updateProviderInstance({
       operation: "upsert",
@@ -287,8 +409,8 @@ const ensureProviderRoute = HttpRouter.add(
         enabled: true,
         config: {
           source: "local",
-          commandPath: resolvedBin,
-          commandArgs: ["acp-bridge"],
+          commandPath: invocation.command,
+          commandArgs: [...invocation.args],
         },
       },
     });
@@ -795,6 +917,7 @@ function startAgyOAuthLogin(
     if (name) {
       cliArgs.push("--name", name);
     }
+    const invocation = buildAgyCommandInvocation({ bin, args: cliArgs });
 
     agyOAuthSession.active = true;
     agyOAuthSession.provider = provider;
@@ -816,12 +939,13 @@ function startAgyOAuthLogin(
       resume(Effect.fail(new AgyCommandError({ message })));
     };
 
-    const child = NodeChildProcess.spawn(bin, cliArgs, {
+    const child = NodeChildProcess.spawn(invocation.command, [...invocation.args], {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
         NO_COLOR: "1",
         PYTHONUNBUFFERED: "1",
+        PYTHONUTF8: "1",
       },
     });
     agyOAuthSession.child = child;
@@ -921,11 +1045,7 @@ function cancelActiveOAuthSession(): void {
     agyOAuthSession.active = false;
     agyOAuthSession.error = null;
     agyOAuthSession.url = null;
-    try {
-      agyOAuthSession.child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+    terminateChildProcess(agyOAuthSession.child);
     agyOAuthSession.child = null;
   } else if (agyOAuthSession.active) {
     agyOAuthSession.status = "cancelled";
