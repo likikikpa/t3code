@@ -46,12 +46,20 @@ import { McpSignInCard } from "./McpSignInCard";
 import * as DateTime from "effect/DateTime";
 import {
   ChevronRightIcon,
+  ChevronsUpDownIcon,
   CircleAlertIcon,
   ExternalLinkIcon,
+  FileMinus2Icon,
+  FilePenLineIcon,
+  FilePlus2Icon,
+  FileSearchIcon,
+  SquareTerminalIcon,
   XIcon,
   RotateCcwIcon,
 } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
+import { Spinner } from "../ui/spinner";
+import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { observeResize } from "../../lib/observeResize";
 import { useThreadShell } from "../../state/entities";
@@ -88,6 +96,13 @@ import {
   workEntryIconName,
   sliceThoughtPreviewSource,
   thoughtPreviewMarkdown,
+  stripShellCommandWrapper,
+  extractCommandSegments,
+  extractCommandDescription,
+  extractReadFilePath,
+  extractReadLineRange,
+  extractFileChangeDiffCounts,
+  formatStepDuration,
 } from "./TimelineWorkEntryRow.logic";
 import { inspectorHasDetail, inspectorRepeatsLabel } from "./V2ItemInspector.logic";
 
@@ -695,6 +710,332 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       }
     : undefined;
 
+  const isToolRunning =
+    workEntry.toolLifecycleStatus === "inProgress" && workLogEntryIsToolLike(workEntry);
+
+  const expandedDetailsContent = (
+    <>
+      {expanded && viewedImage && threadRef ? (
+        <WorkLogDetails kind="media">
+          <ChatMarkdownAssetImage
+            environmentId={threadRef.environmentId}
+            resource={viewedImage.resource}
+            alt={viewedImage.alt}
+            srcFragment={viewedImage.srcFragment}
+            workspaceRoot={workspaceRoot}
+            maxHeightRem={16}
+            onImageExpand={expandImage}
+          />
+        </WorkLogDetails>
+      ) : null}
+      {expanded && workEntry.questionAnswer ? (
+        <QuestionAnswerHistory
+          answer={workEntry.questionAnswer}
+          questions={userInputRequestQuestions(workEntry.structuredPayload)}
+        />
+      ) : null}
+      {expanded && isReasoning ? <ReasoningTraceContent entries={[workEntry]} /> : null}
+      {expanded &&
+      !isReasoning &&
+      !labelOnly &&
+      !workEntry.questionAnswer &&
+      canExpandProjectedItem &&
+      (expandedBody ||
+        showsPlainToolOutput ||
+        (workEntry.projectedItem && plainOutput === undefined)) ? (
+        <WorkLogDetails kind={item?.type === "file_change" ? "compact-panel" : "panel"}>
+          {workEntry.projectedItem && plainOutput === undefined ? (
+            <V2ItemInspector
+              projectedItem={workEntry.projectedItem}
+              environmentId={ctx.activeThreadEnvironmentId}
+              cwd={ctx.markdownCwd}
+              workspaceRoot={workspaceRoot}
+              onOpenToolDiff={ctx.onOpenToolDiff}
+              onImageExpand={expandImage}
+              source={ctx.turnItemSource}
+            />
+          ) : showsPlainToolOutput && workEntry.projectedItem ? (
+            <FetchedToolOutput
+              projectedItem={workEntry.projectedItem}
+              environmentId={ctx.activeThreadEnvironmentId}
+              fileRead={fileRead}
+              cwd={ctx.markdownCwd ?? workspaceRoot}
+              workspaceRoot={workspaceRoot}
+              fallbackBody={plainBody}
+              onImageExpand={expandImage}
+              source={ctx.turnItemSource}
+              showsViewedImage={Boolean(viewedImage)}
+            />
+          ) : (
+            plainBody
+          )}
+        </WorkLogDetails>
+      ) : null}
+    </>
+  );
+
+  if (item?.type === "command_execution" && !workEntry.questionAnswer) {
+    const rawCommand =
+      item.input.trim() || workEntry.rawCommand?.trim() || workEntry.command?.trim() || "";
+    const unwrappedCommand = rawCommand ? stripShellCommandWrapper(rawCommand) : "";
+    const description = extractCommandDescription(workEntry);
+    const { segments, truncated } = unwrappedCommand
+      ? extractCommandSegments(unwrappedCommand)
+      : { segments: [], truncated: false };
+    const commandPreview =
+      segments.length >= 2
+        ? `${segments.join(" • ")}${truncated ? " …" : ""}`
+        : unwrappedCommand.replace(/\s+/gu, " ");
+    const exitCode = item.exitCode;
+    const isFailed = showFailedIndicator || (exitCode !== undefined && exitCode !== 0);
+    const duration = formatStepDuration(
+      item.startedAt ? DateTime.toEpochMillis(item.startedAt) : null,
+      item.completedAt ? DateTime.toEpochMillis(item.completedAt) : null,
+    );
+    const canToggleCommand = canExpandProjectedItem || Boolean(rawCommand || item.output);
+
+    return (
+      <div
+        data-work-entry-id={workEntry.id}
+        data-v2-item-type={item.type}
+        data-v2-item-visibility={workEntry.projectedItem?.visibility}
+        className={cn(
+          "my-1 overflow-hidden rounded-lg border transition-colors",
+          isFailed
+            ? "border-destructive/40 bg-destructive/5"
+            : "border-border/65 bg-card/40 hover:border-border/90 hover:bg-card/65",
+        )}
+      >
+        <div
+          {...(canToggleCommand
+            ? {
+                role: "button" as const,
+                tabIndex: 0 as const,
+                "aria-label": accessibleDisplayText,
+                "aria-expanded": expanded,
+                onClick: toggleExpanded,
+                onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    toggleExpanded();
+                  }
+                },
+              }
+            : {})}
+          className={cn(
+            "flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-xs leading-snug",
+            canToggleCommand && "cursor-pointer select-none",
+          )}
+        >
+          <span
+            className={cn(
+              "flex size-4 shrink-0 items-center justify-center",
+              isFailed ? "text-destructive" : "text-icon-muted",
+            )}
+            aria-hidden
+          >
+            {isToolRunning ? (
+              <Spinner className="size-3.5" />
+            ) : (
+              <SquareTerminalIcon className="size-3.5 stroke-2" />
+            )}
+          </span>
+          <div className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
+            {description ? (
+              <span
+                className={cn(
+                  "min-w-0 shrink truncate text-sm font-normal",
+                  isFailed ? "text-destructive" : "text-foreground/90",
+                )}
+              >
+                {description}
+              </span>
+            ) : null}
+            {commandPreview ? (
+              <span
+                className={cn(
+                  "min-w-0 truncate font-mono text-xs",
+                  description ? "flex-1 text-muted-foreground/80" : "flex-1 text-foreground/85",
+                )}
+              >
+                {commandPreview}
+              </span>
+            ) : !description ? (
+              <span className="min-w-0 flex-1 truncate text-sm text-secondary-label">
+                {previewText}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {isToolRunning ? (
+              <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-4xs font-medium text-primary">
+                <T>Running</T>
+              </span>
+            ) : isFailed ? (
+              <span className="font-mono text-2xs font-medium tabular-nums text-destructive">
+                {exitCode !== undefined ? gt`exit ${{ code: exitCode }}` : gt`failed`}
+              </span>
+            ) : exitCode === 0 || duration ? (
+              <span className="font-mono text-2xs tabular-nums text-muted-foreground/75">
+                {[exitCode === 0 ? gt`exit 0` : null, duration].filter(Boolean).join(" ")}
+              </span>
+            ) : null}
+            {canToggleCommand ? (
+              <ChevronsUpDownIcon
+                aria-hidden
+                className="size-3.5 shrink-0 text-icon-muted opacity-70"
+              />
+            ) : null}
+          </div>
+        </div>
+        {expanded && workEntry.projectedItem ? (
+          <div className="border-t border-border/50 px-2.5 py-2">
+            <V2ItemInspector
+              projectedItem={workEntry.projectedItem}
+              environmentId={ctx.activeThreadEnvironmentId}
+              cwd={ctx.markdownCwd}
+              workspaceRoot={workspaceRoot}
+              onOpenToolDiff={ctx.onOpenToolDiff}
+              onImageExpand={expandImage}
+              source={ctx.turnItemSource}
+            />
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (item?.type === "file_change" && !workEntry.questionAnswer) {
+    const firstOp = item.changes?.[0]?.operation?.toLowerCase();
+    const isCreate = firstOp === "create" || firstOp === "add";
+    const isDelete = firstOp === "delete" || firstOp === "remove";
+    const fileLabel = formatWorkspaceRelativePath(item.fileName, workspaceRoot);
+    const extraCount = item.changes && item.changes.length > 1 ? item.changes.length - 1 : 0;
+    const diffCounts = extractFileChangeDiffCounts(workEntry);
+    const verb = showFailedIndicator
+      ? gt`Edit failed`
+      : isToolRunning
+        ? isCreate
+          ? gt`Creating`
+          : isDelete
+            ? gt`Deleting`
+            : gt`Editing`
+        : isCreate
+          ? gt`Created`
+          : isDelete
+            ? gt`Deleted`
+            : gt`Edited`;
+    const EditIcon = isCreate ? FilePlus2Icon : isDelete ? FileMinus2Icon : FilePenLineIcon;
+    const canToggleEdit =
+      canExpandProjectedItem || Boolean(item.diffStr || item.newStr || item.oldStr);
+
+    return (
+      <div
+        data-work-entry-id={workEntry.id}
+        data-v2-item-type={item.type}
+        data-v2-item-visibility={workEntry.projectedItem?.visibility}
+        className={cn(
+          "my-1 overflow-hidden rounded-lg border transition-colors",
+          showFailedIndicator
+            ? "border-destructive/40 bg-destructive/5"
+            : "border-border/55 bg-card/30 hover:border-border/85 hover:bg-card/55",
+        )}
+      >
+        <div
+          {...(canToggleEdit
+            ? {
+                role: "button" as const,
+                tabIndex: 0 as const,
+                "aria-label": accessibleDisplayText,
+                "aria-expanded": expanded,
+                onClick: toggleExpanded,
+                onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    toggleExpanded();
+                  }
+                },
+              }
+            : {})}
+          className={cn(
+            "flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-xs leading-snug",
+            canToggleEdit && "cursor-pointer select-none",
+          )}
+        >
+          <span
+            className={cn(
+              "flex size-4 shrink-0 items-center justify-center",
+              showFailedIndicator ? "text-destructive" : "text-icon-muted",
+            )}
+            aria-hidden
+          >
+            {isToolRunning ? (
+              <Spinner className="size-3.5" />
+            ) : (
+              <EditIcon className="size-3.5 stroke-2" />
+            )}
+          </span>
+          <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
+            <span
+              className={cn(
+                "shrink-0 text-sm",
+                showFailedIndicator ? "font-medium text-destructive" : "text-muted-foreground",
+              )}
+            >
+              {verb}
+            </span>
+            <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground/90">
+              {fileLabel}
+            </span>
+            {extraCount > 0 ? (
+              <span className="shrink-0 text-2xs text-muted-foreground">+{extraCount}</span>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {diffCounts ? (
+              <span className="flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
+                {diffCounts.additions > 0 ? (
+                  <span className="text-diff-addition">+{diffCounts.additions}</span>
+                ) : null}
+                {diffCounts.deletions > 0 ? (
+                  <span className="text-diff-deletion">-{diffCounts.deletions}</span>
+                ) : null}
+              </span>
+            ) : null}
+            {isToolRunning ? (
+              <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-4xs font-medium text-primary">
+                <T>Editing</T>
+              </span>
+            ) : null}
+            {canToggleEdit ? (
+              <ChevronsUpDownIcon
+                aria-hidden
+                className="size-3.5 shrink-0 text-icon-muted opacity-70"
+              />
+            ) : null}
+          </div>
+        </div>
+        {expanded && workEntry.projectedItem ? (
+          <div className="border-t border-border/50 px-2.5 py-2">
+            <V2ItemInspector
+              projectedItem={workEntry.projectedItem}
+              environmentId={ctx.activeThreadEnvironmentId}
+              cwd={ctx.markdownCwd}
+              workspaceRoot={workspaceRoot}
+              onOpenToolDiff={ctx.onOpenToolDiff}
+              onImageExpand={expandImage}
+              source={ctx.turnItemSource}
+            />
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  const readFilePath =
+    fileRead && !threadLabel ? extractReadFilePath(workEntry, workspaceRoot) : null;
+  const readLineRange = fileRead && !threadLabel ? extractReadLineRange(workEntry) : null;
+
   return (
     <WorkLogRow
       data-work-entry-id={workEntry.id}
@@ -709,57 +1050,80 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           role={showFailedIndicator ? "img" : undefined}
           aria-label={showFailedIndicator ? gt`Tool call failed` : undefined}
         >
-          <ToolActivityIconView
-            icon={entryToolIcon}
-            fallbackName={entryIconName}
-            className="block size-4 shrink-0 stroke-2"
-            muted
-          />
+          {isToolRunning ? (
+            <Spinner className="size-3.5" />
+          ) : fileRead && readFilePath ? (
+            <FileSearchIcon className="block size-3.5 shrink-0 stroke-2" />
+          ) : (
+            <ToolActivityIconView
+              icon={entryToolIcon}
+              fallbackName={entryIconName}
+              className="block size-4 shrink-0 stroke-2"
+              muted
+            />
+          )}
         </span>
       }
       label={
         <div className="min-w-0 flex-1 overflow-hidden">
           <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
-            <span
-              ref={labelRef}
-              onClick={
-                wrapLabel
-                  ? (event) => {
-                      const selection = window.getSelection();
-                      if (
-                        selection &&
-                        !selection.isCollapsed &&
-                        event.currentTarget.contains(selection.anchorNode)
-                      ) {
-                        event.stopPropagation();
+            {fileRead && readFilePath ? (
+              <span
+                ref={labelRef}
+                className="flex min-w-0 flex-1 items-baseline gap-1.5 truncate text-sm"
+              >
+                <span className="shrink-0 text-muted-foreground">
+                  {isToolRunning ? gt`Reading` : gt`Read`}
+                </span>
+                <span className="min-w-0 truncate font-medium text-foreground/90">
+                  {readFilePath}
+                </span>
+                {readLineRange ? (
+                  <span className="shrink-0 text-xs text-muted-foreground/80">{readLineRange}</span>
+                ) : null}
+              </span>
+            ) : (
+              <span
+                ref={labelRef}
+                onClick={
+                  wrapLabel
+                    ? (event) => {
+                        const selection = window.getSelection();
+                        if (
+                          selection &&
+                          !selection.isCollapsed &&
+                          event.currentTarget.contains(selection.anchorNode)
+                        ) {
+                          event.stopPropagation();
+                        }
                       }
+                    : undefined
+                }
+                className={cn(
+                  answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
+                  wrapLabel ? "whitespace-pre-wrap select-text! wrap-anywhere" : "truncate",
+                  headingClass,
+                )}
+              >
+                {isReasoning && !expanded ? (
+                  <ChatMarkdown
+                    inline
+                    text={sliceThoughtPreviewSource(workEntry.detail ?? previewText)}
+                    cwd={ctx.markdownCwd}
+                    parseRawHtml={false}
+                    extensions={
+                      workEntry.toolLifecycleStatus === "inProgress"
+                        ? thoughtPreviewMarkdown(gt`Thinking`)
+                        : thoughtPreviewMarkdown(gt`Thought`)
                     }
-                  : undefined
-              }
-              className={cn(
-                answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
-                wrapLabel ? "whitespace-pre-wrap select-text! wrap-anywhere" : "truncate",
-                headingClass,
-              )}
-            >
-              {isReasoning && !expanded ? (
-                <ChatMarkdown
-                  inline
-                  text={sliceThoughtPreviewSource(workEntry.detail ?? previewText)}
-                  cwd={ctx.markdownCwd}
-                  parseRawHtml={false}
-                  extensions={
-                    workEntry.toolLifecycleStatus === "inProgress"
-                      ? thoughtPreviewMarkdown(gt`Thinking`)
-                      : thoughtPreviewMarkdown(gt`Thought`)
-                  }
-                />
-              ) : threadLabel ? (
-                <ThreadReadLabel label={threadLabel} linked={ctx.threadRef !== null} />
-              ) : (
-                previewText
-              )}
-            </span>
+                  />
+                ) : threadLabel ? (
+                  <ThreadReadLabel label={threadLabel} linked={ctx.threadRef !== null} />
+                ) : (
+                  previewText
+                )}
+              </span>
+            )}
             {answerPreview ? (
               <span
                 className={cn(
@@ -780,6 +1144,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       }
       trailing={
         <>
+          {isToolRunning ? (
+            <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-4xs font-medium text-primary">
+              <T>Running</T>
+            </span>
+          ) : null}
           {/* Notices skip the timestamp so hovering never moves Sign in. */}
           {item?.type !== "system_notice" ? (
             <TimelineRowTimestamp
@@ -841,62 +1210,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </>
       }
     >
-      {expanded && viewedImage && threadRef ? (
-        <WorkLogDetails kind="media">
-          <ChatMarkdownAssetImage
-            environmentId={threadRef.environmentId}
-            resource={viewedImage.resource}
-            alt={viewedImage.alt}
-            srcFragment={viewedImage.srcFragment}
-            workspaceRoot={workspaceRoot}
-            maxHeightRem={16}
-            onImageExpand={expandImage}
-          />
-        </WorkLogDetails>
-      ) : null}
-      {expanded && workEntry.questionAnswer ? (
-        <QuestionAnswerHistory
-          answer={workEntry.questionAnswer}
-          questions={userInputRequestQuestions(workEntry.structuredPayload)}
-        />
-      ) : null}
-      {expanded && isReasoning ? <ReasoningTraceContent entries={[workEntry]} /> : null}
-      {expanded &&
-      !isReasoning &&
-      !labelOnly &&
-      !workEntry.questionAnswer &&
-      canExpandProjectedItem &&
-      (expandedBody ||
-        showsPlainToolOutput ||
-        (workEntry.projectedItem && plainOutput === undefined)) ? (
-        <WorkLogDetails kind={item?.type === "file_change" ? "compact-panel" : "panel"}>
-          {workEntry.projectedItem && plainOutput === undefined ? (
-            <V2ItemInspector
-              projectedItem={workEntry.projectedItem}
-              environmentId={ctx.activeThreadEnvironmentId}
-              cwd={ctx.markdownCwd}
-              workspaceRoot={workspaceRoot}
-              onOpenToolDiff={ctx.onOpenToolDiff}
-              onImageExpand={expandImage}
-              source={ctx.turnItemSource}
-            />
-          ) : showsPlainToolOutput && workEntry.projectedItem ? (
-            <FetchedToolOutput
-              projectedItem={workEntry.projectedItem}
-              environmentId={ctx.activeThreadEnvironmentId}
-              fileRead={fileRead}
-              cwd={ctx.markdownCwd ?? workspaceRoot}
-              workspaceRoot={workspaceRoot}
-              fallbackBody={plainBody}
-              onImageExpand={expandImage}
-              source={ctx.turnItemSource}
-              showsViewedImage={Boolean(viewedImage)}
-            />
-          ) : (
-            plainBody
-          )}
-        </WorkLogDetails>
-      ) : null}
+      {expandedDetailsContent}
     </WorkLogRow>
   );
 }

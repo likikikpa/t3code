@@ -1,11 +1,26 @@
 import { ProviderDriverKind } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { isGeminiAgyProvider } from "./ProviderInstanceIcon";
+import { isClaudeModel, isGeminiAgyProvider } from "./ProviderInstanceIcon";
 
 const acpRegistry = ProviderDriverKind.make("acpRegistry");
 const codex = ProviderDriverKind.make("codex");
 const claudeAgent = ProviderDriverKind.make("claudeAgent");
+
+describe("isClaudeModel", () => {
+  it("matches Claude model slugs and display names case-insensitively", () => {
+    expect(isClaudeModel({ modelSlug: "claude-opus-5-5" })).toBe(true);
+    expect(isClaudeModel({ modelSlug: "claude-sonnet-5-5" })).toBe(true);
+    expect(isClaudeModel({ modelName: "Claude Opus 5.5" })).toBe(true);
+    expect(isClaudeModel({ modelSlug: "agy/CLAUDE-sonnet", modelName: "Sonnet" })).toBe(true);
+  });
+
+  it("returns false for Gemini and other non-Claude models", () => {
+    expect(isClaudeModel({ modelSlug: "gemini-4-neon", modelName: "Gemini 4 Neon" })).toBe(false);
+    expect(isClaudeModel({ modelSlug: "gpt-5", modelName: "GPT-5" })).toBe(false);
+    expect(isClaudeModel({})).toBe(false);
+  });
+});
 
 describe("isGeminiAgyProvider", () => {
   it("matches AGY Harness and Gemini display names for ACP registry providers", () => {

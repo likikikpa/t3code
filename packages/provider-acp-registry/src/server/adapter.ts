@@ -1,4 +1,8 @@
 import {
+  isAntigravityAcpRegistryTarget,
+  normalizeAntigravityRegistryToolCall,
+} from "./antigravityAcp.ts";
+import {
   extractClaudeSubagentUpdate,
   extractClaudeSubagentSessionEvent,
   isClaudeProvisionalSubagentTool,
@@ -198,11 +202,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   const startupKey =
     options.settings.source === "local" ? `local:${options.instanceId}` : registryAgentId;
   const isDevin = registryAgentId === "devin";
-  const isAntigravityCli =
-    options.settings.source === "local" &&
-    /^(?:agy|antigravity)(?:\.(?:exe|cmd|bat))?$/i.test(
-      options.settings.commandPath.split(/[\\/]/).pop() ?? "",
-    );
+  const isAntigravityCli = isAntigravityAcpRegistryTarget(options.instanceId, options.settings);
   const isOmp =
     options.settings.source === "local" &&
     /^omp(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? "");
@@ -277,7 +277,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
     compactViaAdvertisedCommand: true,
     ...(isAntigravityCli
-      ? { wakeOnDetachedRequest: true, replyEndsWithUsageUpdate: true, deferMcpTools: "proxy" }
+      ? {
+          wakeOnDetachedRequest: true,
+          replyEndsWithUsageUpdate: true,
+          deferMcpTools: "proxy",
+          normalizeToolCall: normalizeAntigravityRegistryToolCall,
+        }
       : {}),
     promptFailure: (cause) =>
       acpRegistryPromptFailure(isVibe ? "mistral-vibe" : registryAgentId, cause),

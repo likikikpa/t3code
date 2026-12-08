@@ -577,7 +577,11 @@ function extractToolCallCommand(
   verbatim = false,
 ): string | undefined {
   if (isRecord(rawInput)) {
-    const directCommand = normalizeCommandValue(rawInput.command, verbatim);
+    const directCommand =
+      normalizeCommandValue(rawInput.command, verbatim) ??
+      normalizeCommandValue(rawInput.CommandLine, verbatim) ??
+      normalizeCommandValue(rawInput.command_line, verbatim) ??
+      normalizeCommandValue(rawInput.commandLine, verbatim);
     if (directCommand) {
       return directCommand;
     }
@@ -648,11 +652,17 @@ function locationsFromToolCallInput(input: {
     pushPath(input.rawInput.path);
     pushPath(input.rawInput.filePath);
     pushPath(input.rawInput.file_path);
+    pushPath(input.rawInput.AbsolutePath);
+    pushPath(input.rawInput.TargetFile);
+    pushPath(input.rawInput.SearchPath);
+    pushPath(input.rawInput.DirectoryPath);
   }
   if (isRecord(input.rawOutput)) {
     pushPath(input.rawOutput.path);
     pushPath(input.rawOutput.filePath);
     pushPath(input.rawOutput.file_path);
+    pushPath(input.rawOutput.AbsolutePath);
+    pushPath(input.rawOutput.TargetFile);
   }
 
   return locations.length > 0 ? locations : undefined;

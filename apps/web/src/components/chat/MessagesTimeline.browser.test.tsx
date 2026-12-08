@@ -414,9 +414,12 @@ describe("MessagesTimeline work rows", () => {
       work("work-step", { runId, label: "Ran check", tone: "tool" }),
       message("Done", { role: "assistant", runId }, "final"),
     ];
-    await using screen = await render(<MessagesTimeline {...props} timelineEntries={entries} />, {
-      container,
-    });
+    await using screen = await render(
+      <MessagesTimeline {...props} stepByStep={false} timelineEntries={entries} />,
+      {
+        container,
+      },
+    );
     const heading = screen.getByRole("button", { name: /^Worked for/ });
     await expect.element(heading).toHaveStyle({ pointerEvents: "auto" });
     const viewport = props.listRef.current!.getScrollableNode()!;
@@ -427,6 +430,7 @@ describe("MessagesTimeline work rows", () => {
     await screen.rerender(
       <MessagesTimeline
         {...props}
+        stepByStep={false}
         timelineEntries={[
           ...entries,
           message("Streamed reply\n\n".repeat(40), { role: "assistant", runId }, "streamed"),
@@ -888,6 +892,7 @@ describe("MessagesTimeline messages", () => {
         routeThreadKey={routeThreadKey}
         liveFollowEnabled={mode === "at-end"}
         isWorking={mode === "at-end"}
+        {...(mode.startsWith("grouped-") ? { stepByStep: false } : {})}
         {...(inline
           ? {}
           : {

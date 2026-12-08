@@ -49,3 +49,77 @@ describe("long active tool groups", () => {
     },
   );
 });
+
+describe("stepByStep mode", () => {
+  it("emits individual chronological tool rows live while working and keeps them visible after completion", () => {
+    const runId = RunId.make("step-run");
+    const createdAt = "2026-12-08T10:00:00Z";
+    const timelineEntries = [
+      {
+        id: "step-1",
+        kind: "work" as const,
+        createdAt,
+        entry: {
+          id: "step-1",
+          createdAt,
+          runId,
+          label: "Check git status",
+          command: "git status",
+          tone: "tool" as const,
+          itemType: "command_execution" as const,
+          toolLifecycleStatus: "completed" as const,
+        },
+      },
+      {
+        id: "step-2",
+        kind: "work" as const,
+        createdAt,
+        entry: {
+          id: "step-2",
+          createdAt,
+          runId,
+          label: "Read package.json",
+          tone: "tool" as const,
+          itemType: "dynamic_tool" as const,
+          toolLifecycleStatus: "inProgress" as const,
+        },
+      },
+    ];
+
+    const liveRows = deriveMessagesTimelineRows({
+      timelineEntries,
+      isWorking: true,
+      runningRunId: runId,
+      activeTurnStartedAt: createdAt,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      toolCallVisibility: "showAll",
+      stepByStep: true,
+    });
+
+    expect(liveRows.some((row) => row.kind === "work-live")).toBe(false);
+    expect(liveRows.some((row) => row.kind === "work-toggle")).toBe(false);
+    const liveWorkRows = liveRows.filter((row) => row.kind === "work");
+    expect(liveWorkRows.map((row) => row.id)).toEqual(["step-1", "step-2"]);
+
+    const completedRows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        timelineEntries[0]!,
+        {
+          ...timelineEntries[1]!,
+          entry: { ...timelineEntries[1]!.entry, toolLifecycleStatus: "completed" as const },
+        },
+      ],
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      toolCallVisibility: "showAll",
+      stepByStep: true,
+    });
+
+    expect(completedRows.some((row) => row.kind === "turn-fold")).toBe(false);
+    expect(completedRows.some((row) => row.kind === "work-toggle")).toBe(false);
+    const completedWorkRows = completedRows.filter((row) => row.kind === "work");
+    expect(completedWorkRows.map((row) => row.id)).toEqual(["step-1", "step-2"]);
+  });
+});

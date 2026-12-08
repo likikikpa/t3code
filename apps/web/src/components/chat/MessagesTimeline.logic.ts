@@ -1798,9 +1798,14 @@ export function deriveMessagesTimelineRows(
     worktreeSetup?: WorktreeSetupSnapshot | null;
     toolCallVisibility?: ToolCallVisibility;
     revealedMessageId?: MessageId | null;
+    stepByStep?: boolean;
   },
   resolve: MessageResolver = m,
 ): MessagesTimelineRow[] {
+  const stepByStep =
+    input.stepByStep === true &&
+    input.toolCallVisibility !== "zen" &&
+    input.toolCallVisibility !== "hideAll";
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
   for (const entry of timelineEntries) {
@@ -1848,7 +1853,7 @@ export function deriveMessagesTimelineRows(
   const runlessWorkActive = input.isWorking && input.runlessWorkActive === true;
   const turnGroups =
     input.toolCallVisibility === "zen" ? null : groupTimelineEntriesByTurn(timelineEntries);
-  const foldsByAnchorEntryId =
+  const rawFoldsByAnchorEntryId =
     turnGroups === null
       ? new Map<string, TurnFold>()
       : deriveTurnFolds({
@@ -1865,6 +1870,21 @@ export function deriveMessagesTimelineRows(
           ]),
           resolve,
         });
+  const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
+  const foldsByAnchorEntryId = stepByStep
+    ? new Map(
+        [...rawFoldsByAnchorEntryId.entries()].filter(([, fold]) =>
+          [...fold.entryIds].some((entryId) => {
+            const entry = timelineEntryById.get(entryId);
+            return (
+              entry?.kind === "work" &&
+              Boolean(entry.entry.projectedItem?.item.deferredWork) &&
+              !supersededWorkItemIds.has(String(entry.entry.projectedItem!.sourceItemId))
+            );
+          }),
+        ),
+      )
+    : rawFoldsByAnchorEntryId;
   const standaloneTrailingWorkEntryIds =
     turnGroups === null
       ? new Set<string>()
@@ -1874,7 +1894,6 @@ export function deriveMessagesTimelineRows(
           unfoldedRunIds: activeVisualResponseRunIds,
           runlessWorkActive,
         });
-  const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
   const collapsedEntryIds = new Set<string>();
   const collapsedFoldMemberIds = new Set<string>();
   for (const fold of foldsByAnchorEntryId.values()) {
@@ -1921,7 +1940,7 @@ export function deriveMessagesTimelineRows(
     workEntryHiddenByToolCallVisibility(entry, input.toolCallVisibility);
 
   const activeToolEntries: Array<Extract<TimelineEntry, { kind: "work" }>> = [];
-  if (input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
+  if (!stepByStep && input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
     let tailAttemptId: string | null | undefined;
     for (let index = timelineEntries.length - 1; index >= activeTurnHeaderIndex; index -= 1) {
       const entry = timelineEntries[index]!;
@@ -2277,6 +2296,34 @@ export function deriveMessagesTimelineRows(
           groupedEntries: [timelineEntry.entry],
           isExpandedToolGroup: false,
         });
+        continue;
+      }
+      if (stepByStep) {
+        const entry = timelineEntry.entry;
+        const isActiveEntry = workEntryIsInActiveRun(entry);
+        const isVisible = workEntryIsVisibleInGroup(
+          entry,
+          isActiveEntry ||
+            (entry.toolLifecycleStatus === "inProgress" &&
+              entry.runId != null &&
+              entry.runId !== unsettledRunId &&
+              failedRunIds.has(entry.runId)),
+        );
+        if (isVisible) {
+          if (isActiveEntry) {
+            hasActivityRow = true;
+          }
+          nextRows.push({
+            kind: "work",
+            id: timelineEntry.id,
+            createdAt: timelineEntry.createdAt,
+            groupedEntries: [entry],
+            isExpandedToolGroup: false,
+          });
+          nextRows.push(
+            ...viewedImagesRows(workGroupId(timelineEntry.id), timelineEntry.createdAt, [entry]),
+          );
+        }
         continue;
       }
       const groupedEntries = [timelineEntry.entry];

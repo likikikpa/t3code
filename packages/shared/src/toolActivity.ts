@@ -148,12 +148,18 @@ function extractToolCommand(data: Record<string, unknown> | undefined, title: st
   const itemInput = asRecord(item?.input);
   const itemResult = asRecord(item?.result);
   const rawInput = asRecord(data?.rawInput);
+  const rawOutput = asRecord(data?.rawOutput);
   const candidates = [
     normalizeCommandValue(item?.command),
     normalizeCommandValue(itemInput?.command),
     normalizeCommandValue(itemResult?.command),
     normalizeCommandValue(data?.command),
     normalizeCommandValue(rawInput?.command),
+    normalizeCommandValue(rawInput?.CommandLine),
+    normalizeCommandValue(rawInput?.command_line),
+    normalizeCommandValue(rawInput?.commandLine),
+    normalizeCommandValue(rawOutput?.commandLine),
+    normalizeCommandValue(rawOutput?.command_line),
   ];
   const direct = candidates.find((candidate) => candidate !== undefined);
   if (direct) {
@@ -174,6 +180,10 @@ const PATH_KEYS = [
   "path",
   "filePath",
   "file_path",
+  "AbsolutePath",
+  "TargetFile",
+  "SearchPath",
+  "DirectoryPath",
   "relativePath",
   "filename",
   "fileName",

@@ -1537,6 +1537,7 @@ function textFromUnknown(value: unknown): string | undefined {
     "output",
     "combinedOutput",
     "combined_output",
+    "formatted_output",
     "content",
     "text",
     "message",
@@ -2378,6 +2379,21 @@ const ACP_SUBAGENT_TRAILING_DRAIN_POLL_MS = [
   500, 1_000, 1_500, 2_000, 2_000, 3_000, 4_000, 5_000, 5_000, 6_000,
 ] as const;
 
+function countUnifiedDiffLines(
+  diffStr: string,
+): { readonly additions: number; readonly deletions: number } | undefined {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of diffStr.split("\n")) {
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      additions += 1;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      deletions += 1;
+    }
+  }
+  return additions > 0 || deletions > 0 ? { additions, deletions } : undefined;
+}
+
 function buildAcpStandardToolTurnItem(input: {
   readonly base: {
     readonly id: OrchestrationV2TurnItem["id"];
@@ -2423,6 +2439,7 @@ function buildAcpStandardToolTurnItem(input: {
     projectAsCommandExecution,
     inputVariant,
   } = input;
+  const diffCounts = diffText === undefined ? undefined : countUnifiedDiffLines(diffText);
   if (changes.length > 0) {
     return {
       ...base,
@@ -2430,6 +2447,7 @@ function buildAcpStandardToolTurnItem(input: {
       fileName: changes[0]!.path,
       changes,
       ...(diffText === undefined ? {} : { diffStr: diffText }),
+      ...(diffCounts === undefined ? {} : diffCounts),
     };
   }
   switch (toolCall.kind) {
@@ -2520,6 +2538,7 @@ function buildAcpStandardToolTurnItem(input: {
         type: "file_change",
         fileName: path ?? toolCall.title ?? "File change",
         ...(snippet ?? (unpreviewable || diffText === undefined ? {} : { diffStr: diffText })),
+        ...(unpreviewable || diffCounts === undefined ? {} : diffCounts),
       };
     }
     case "fetch": {

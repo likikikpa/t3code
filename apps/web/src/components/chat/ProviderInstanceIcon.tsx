@@ -116,9 +116,20 @@ export function isGeminiAgyProvider(input: {
   );
 }
 
+export function isClaudeModel(input: {
+  readonly modelSlug?: string | undefined;
+  readonly modelName?: string | undefined;
+}): boolean {
+  const slug = input.modelSlug?.trim().toLowerCase() ?? "";
+  const name = input.modelName?.trim().toLowerCase() ?? "";
+  return slug.includes("claude") || name.includes("claude");
+}
+
 export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
   driverKind: ProviderDriverKind;
   displayName: string;
+  modelSlug?: string | undefined;
+  modelName?: string | undefined;
   accentColor?: string | undefined;
   acpRegistryAgentId?: string | undefined;
   acpRegistryIconUrl?: string | undefined;
@@ -156,6 +167,12 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     acpRegistryAgentId: props.acpRegistryAgentId,
     acpRegistryIconUrl: props.acpRegistryIconUrl,
   });
+  const useClaudeModelIcon =
+    (useGeminiAgyIcon || props.driverKind === "antigravity") &&
+    isClaudeModel({
+      modelSlug: props.modelSlug,
+      modelName: props.modelName,
+    });
 
   return (
     <span
@@ -166,7 +183,9 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
       style={accentStyle}
       data-provider-accent-color={accentColor}
     >
-      {isAcpRegistry ? (
+      {useClaudeModelIcon ? (
+        <ClaudeAI className={cn("size-5 shrink-0 text-[#d97757]", iconClassName)} aria-hidden />
+      ) : isAcpRegistry ? (
         useGeminiAgyIcon ? (
           <GeminiIcon className={cn("size-5 shrink-0", iconClassName)} aria-hidden />
         ) : (
