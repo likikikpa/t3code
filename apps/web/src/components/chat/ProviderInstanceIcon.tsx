@@ -116,10 +116,24 @@ export function isGeminiAgyProvider(input: {
   );
 }
 
+export function isAgyOrchestratorModel(input: {
+  readonly modelSlug?: string | undefined;
+  readonly modelName?: string | undefined;
+}): boolean {
+  const slug = input.modelSlug?.trim().toLowerCase() ?? "";
+  const name = input.modelName?.trim().toLowerCase() ?? "";
+  return (
+    slug.startsWith("agy-orchestrator:") ||
+    name.startsWith("orchestrator ·") ||
+    name.startsWith("orchestrator:")
+  );
+}
+
 export function isClaudeModel(input: {
   readonly modelSlug?: string | undefined;
   readonly modelName?: string | undefined;
 }): boolean {
+  if (isAgyOrchestratorModel(input)) return false;
   const slug = input.modelSlug?.trim().toLowerCase() ?? "";
   const name = input.modelName?.trim().toLowerCase() ?? "";
   return slug.includes("claude") || name.includes("claude");

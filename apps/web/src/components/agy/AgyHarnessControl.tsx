@@ -18,6 +18,7 @@ import {
   UserPlusIcon,
   UsersIcon,
   XIcon,
+  ZapIcon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { cn } from "../../lib/utils";
@@ -84,6 +85,23 @@ interface AgyAccountRow {
   readonly cooldowns: Readonly<Record<string, AgyCooldownInfo>>;
 }
 
+interface AgyWarmupItem {
+  readonly profile: string;
+  readonly provider: "google" | "codex";
+  readonly family: string;
+  readonly model: string;
+  readonly prompt: string;
+  readonly ok: boolean;
+  readonly error?: string;
+}
+
+interface AgyWarmupSummary {
+  readonly ok: boolean;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly results: ReadonlyArray<AgyWarmupItem>;
+}
+
 interface AgySnapshot {
   readonly strategy: string;
   readonly auto_drain: boolean;
@@ -97,6 +115,9 @@ interface AgySnapshot {
   readonly order: {
     readonly google: ReadonlyArray<string>;
     readonly codex: ReadonlyArray<string>;
+    readonly gemini?: ReadonlyArray<string>;
+    readonly claude?: ReadonlyArray<string>;
+    readonly gpt?: ReadonlyArray<string>;
   };
   readonly shared_quota?: AgySharedQuota;
   readonly accounts: {
@@ -109,6 +130,7 @@ interface AgySnapshot {
   readonly provider_registered?: boolean;
   readonly provider_instance_id?: string;
   readonly studio_synced?: boolean;
+  readonly warmup?: AgyWarmupSummary;
   readonly removed?: {
     readonly profile: string;
     readonly provider: "google" | "codex";
@@ -302,7 +324,7 @@ export function AgyHarnessControl() {
     profile: string,
     family: "all" | "gemini" | "claude" | "gpt",
   ) => {
-    setBusyAction(`switch:${profile}`);
+    setBusyAction(`switch:${profile}:${family}`);
     setError(null);
     setNotice(null);
     try {
@@ -311,13 +333,76 @@ export function AgyHarnessControl() {
         body: { profile, family, studio: syncStudio },
       });
       setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data));
+      const familyLabel =
+        family === "gemini"
+          ? gt`Gemini`
+          : family === "claude"
+            ? gt`Claude`
+            : family === "gpt"
+              ? gt`ChatGPT`
+              : gt`Gemini + Claude`;
       setNotice(
         data.studio_synced
-          ? gt`Active account switched to ${profile} (synced to Android Studio).`
-          : gt`Active account switched to ${profile}.`,
+          ? gt`Switched ${familyLabel} to ${profile} (synced to Android Studio).`
+          : gt`Switched ${familyLabel} to ${profile}.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+    setBusyAction(null);
+  };
+
+  const handleWarmupAccount = async (input: {
+    readonly profile?: string;
+    readonly provider?: "auto" | "google" | "codex";
+    readonly family?: "all" | "gemini" | "claude" | "gpt";
+    readonly all?: boolean;
+  }) => {
+    const busyKey = input.profile
+      ? `warmup:${input.provider ?? "auto"}:${input.profile}`
+      : `warmup:all:${input.provider ?? "auto"}`;
+    setBusyAction(busyKey);
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/warmup", {
+        method: "POST",
+        body: input,
+      });
+      setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data));
+      const summary = data.warmup;
+      const targetLabel = input.profile
+        ? input.profile
+        : input.provider === "google"
+          ? gt`all Google accounts`
+          : input.provider === "codex"
+            ? gt`all ChatGPT accounts`
+            : gt`all accounts`;
+      if (summary) {
+        if (summary.failed === 0) {
+          setNotice(
+            gt`Warmed up ${targetLabel} (${summary.succeeded} tiny prompt${summary.succeeded === 1 ? "" : "s"} sent).`,
+          );
+        } else {
+          const firstErr = summary.results.find((item) => !item.ok)?.error;
+          setError(
+            firstErr
+              ? gt`Warm-up finished with ${summary.succeeded} succeeded, ${summary.failed} failed: ${firstErr}`
+              : gt`Warm-up finished with ${summary.succeeded} succeeded, ${summary.failed} failed.`,
+          );
+        }
+      } else {
+        setNotice(gt`Warmed up ${targetLabel}.`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "HTTP 404") {
+        setError(
+          gt`The running AGY Web App server does not have the warm-up route loaded yet. Restart it with "agy stop && agy start" and refresh.`,
+        );
+      } else {
+        setError(msg);
+      }
     }
     setBusyAction(null);
   };
@@ -348,7 +433,7 @@ export function AgyHarnessControl() {
   const handleUpdateDrain = async (patch: {
     readonly enabled?: boolean;
     readonly cutoff?: number;
-    readonly provider?: "google" | "codex";
+    readonly provider?: "google" | "codex" | "gemini" | "claude" | "gpt";
     readonly order?: ReadonlyArray<string>;
     readonly resetCooldowns?: boolean;
   }) => {
@@ -370,9 +455,23 @@ export function AgyHarnessControl() {
     setBusyAction(null);
   };
 
-  const handleMoveInQueue = (provider: "google" | "codex", index: number, delta: -1 | 1) => {
+  const resolveOrderList = (
+    current: AgySnapshot,
+    target: "google" | "codex" | "gemini" | "claude" | "gpt",
+  ): ReadonlyArray<string> => {
+    if (target === "gemini") return current.order.gemini ?? current.order.google;
+    if (target === "claude") return current.order.claude ?? current.order.google;
+    if (target === "gpt") return current.order.gpt ?? current.order.codex;
+    return current.order[target];
+  };
+
+  const handleMoveInQueue = (
+    provider: "google" | "codex" | "gemini" | "claude" | "gpt",
+    index: number,
+    delta: -1 | 1,
+  ) => {
     if (!snapshot) return;
-    const list = [...snapshot.order[provider]];
+    const list = [...resolveOrderList(snapshot, provider)];
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= list.length) return;
     const [moved] = list.splice(index, 1);
@@ -1007,18 +1106,37 @@ export function AgyHarnessControl() {
                   {accountSections.map(({ key, title }) => {
                     const rows = snapshot?.accounts[key] ?? [];
                     if (rows.length === 0) return null;
+                    const isWarmingSection = busyAction === `warmup:all:${key}`;
                     return (
                       <div key={key} className="space-y-2">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                          {key === "google" ? (
-                            <>
-                              <GeminiIcon className="size-3.5 shrink-0" />
-                              <ClaudeAI className="size-3.5 shrink-0" />
-                            </>
-                          ) : (
-                            <OpenAI className="size-3.5 shrink-0 text-success" />
-                          )}
-                          <span>{title}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                            {key === "google" ? (
+                              <>
+                                <GeminiIcon className="size-3.5 shrink-0" />
+                                <ClaudeAI className="size-3.5 shrink-0" />
+                              </>
+                            ) : (
+                              <OpenAI className="size-3.5 shrink-0 text-success" />
+                            )}
+                            <span>{title}</span>
+                          </div>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void handleWarmupAccount({ provider: key, all: true, family: "all" })
+                            }
+                            title={gt`Send a tiny random prompt (~0.01%) to each account in this group to start reset timers`}
+                          >
+                            {isWarmingSection ? (
+                              <Loader2Icon className="size-3 animate-spin" />
+                            ) : (
+                              <ZapIcon className="size-3" />
+                            )}
+                            <span>{isWarmingSection ? gt`Warming up…` : gt`Warm up all`}</span>
+                          </Button>
                         </div>
                         <div className="space-y-2">
                           {rows.map((row) => {
@@ -1026,6 +1144,7 @@ export function AgyHarnessControl() {
                             const rowKey = `${key}:${row.name}`;
                             const isConfirming = confirmRemoveKey === rowKey;
                             const isRemoving = busyAction === `remove:${rowKey}`;
+                            const isWarmingRow = busyAction === `warmup:${key}:${row.name}`;
                             const hasError = Boolean(row.error);
                             return (
                               <div
@@ -1079,6 +1198,28 @@ export function AgyHarnessControl() {
                                         </T>
                                       </Badge>
                                     ))}
+                                    {!hasError ? (
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        disabled={busyAction !== null}
+                                        onClick={() =>
+                                          void handleWarmupAccount({
+                                            profile: row.name,
+                                            provider: key,
+                                            family: key === "codex" ? "gpt" : "all",
+                                          })
+                                        }
+                                        title={gt`Manually warm up ${row.name} with a tiny random prompt (~0.01% quota)`}
+                                      >
+                                        {isWarmingRow ? (
+                                          <Loader2Icon className="size-3 animate-spin" />
+                                        ) : (
+                                          <ZapIcon className="size-3" />
+                                        )}
+                                        <span>{isWarmingRow ? gt`Warming…` : gt`Warm up`}</span>
+                                      </Button>
+                                    ) : null}
                                     {isConfirming ? (
                                       <div className="flex items-center gap-1">
                                         <Button
@@ -1271,10 +1412,13 @@ export function AgyHarnessControl() {
                         <div className="space-y-2">
                           {rows.map((row) => {
                             const isActive = row.active_for.length > 0;
+                            const isGeminiActive = row.active_for.includes("gemini");
+                            const isClaudeActive = row.active_for.includes("claude");
                             const minPct = lowestAccountPct(row);
                             const rowKey = `${key}:${row.name}`;
                             const isConfirming = confirmRemoveKey === rowKey;
                             const isRemoving = busyAction === `remove:${rowKey}`;
+                            const isWarmingRow = busyAction === `warmup:${key}:${row.name}`;
                             const hasError = Boolean(row.error);
                             return (
                               <div
@@ -1303,11 +1447,13 @@ export function AgyHarnessControl() {
                                         </T>
                                       </span>
                                     ) : null}
-                                    {isActive ? (
-                                      <Badge size="sm" variant="default">
-                                        <T>Active</T>
+                                    {row.active_for.map((fam) => (
+                                      <Badge key={fam} size="sm" variant="default">
+                                        <T>
+                                          ACTIVE:<Var>{fam.toUpperCase()}</Var>
+                                        </T>
                                       </Badge>
-                                    ) : null}
+                                    ))}
                                     {hasError ? (
                                       <Badge size="sm" variant="destructive">
                                         <T>Not working</T>
@@ -1327,22 +1473,91 @@ export function AgyHarnessControl() {
                                     </div>
                                   ) : null}
                                 </div>
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   {!hasError ? (
-                                    <Button
-                                      size="sm"
-                                      variant={isActive ? "secondary" : "default"}
-                                      disabled={busyAction !== null}
-                                      onClick={() =>
-                                        void handleSwitchAccount(
-                                          row.name,
-                                          key === "google" ? "all" : "gpt",
-                                        )
-                                      }
-                                    >
-                                      {isActive ? <CheckIcon className="size-3.5" /> : null}
-                                      <span>{isActive ? gt`Re-apply` : gt`Use account`}</span>
-                                    </Button>
+                                    <>
+                                      {key === "google" ? (
+                                        <>
+                                          <Button
+                                            size="xs"
+                                            variant={isGeminiActive ? "secondary" : "outline"}
+                                            disabled={busyAction !== null}
+                                            onClick={() =>
+                                              void handleSwitchAccount(row.name, "gemini")
+                                            }
+                                            title={gt`Use ${row.name} for Gemini only (keeps Claude on its own account)`}
+                                          >
+                                            <GeminiIcon className="size-3 shrink-0" />
+                                            <span>
+                                              <T>Gemini</T>
+                                            </span>
+                                          </Button>
+                                          <Button
+                                            size="xs"
+                                            variant={isClaudeActive ? "secondary" : "outline"}
+                                            disabled={busyAction !== null}
+                                            onClick={() =>
+                                              void handleSwitchAccount(row.name, "claude")
+                                            }
+                                            title={gt`Use ${row.name} for Claude only (keeps Gemini on its own account)`}
+                                          >
+                                            <ClaudeAI className="size-3 shrink-0 text-[#d97757]" />
+                                            <span>
+                                              <T>Claude</T>
+                                            </span>
+                                          </Button>
+                                          <Button
+                                            size="xs"
+                                            variant={
+                                              isGeminiActive && isClaudeActive
+                                                ? "secondary"
+                                                : "default"
+                                            }
+                                            disabled={busyAction !== null}
+                                            onClick={() =>
+                                              void handleSwitchAccount(row.name, "all")
+                                            }
+                                          >
+                                            {isGeminiActive && isClaudeActive ? (
+                                              <CheckIcon className="size-3" />
+                                            ) : null}
+                                            <span>
+                                              <T>Both</T>
+                                            </span>
+                                          </Button>
+                                        </>
+                                      ) : (
+                                        <Button
+                                          size="sm"
+                                          variant={isActive ? "secondary" : "default"}
+                                          disabled={busyAction !== null}
+                                          onClick={() => void handleSwitchAccount(row.name, "gpt")}
+                                        >
+                                          {isActive ? <CheckIcon className="size-3.5" /> : null}
+                                          <span>{isActive ? gt`Re-apply` : gt`Use account`}</span>
+                                        </Button>
+                                      )}
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        disabled={busyAction !== null}
+                                        onClick={() =>
+                                          void handleWarmupAccount({
+                                            profile: row.name,
+                                            provider: key,
+                                            family: key === "codex" ? "gpt" : "all",
+                                          })
+                                        }
+                                        title={gt`Manually warm up ${row.name} with a tiny random prompt (~0.01% quota)`}
+                                      >
+                                        {isWarmingRow ? (
+                                          <Loader2Icon className="size-3 animate-spin" />
+                                        ) : (
+                                          <ZapIcon className="size-3" />
+                                        )}
+                                        <span>{isWarmingRow ? gt`Warming…` : gt`Warm up`}</span>
+                                      </Button>
+                                    </>
                                   ) : null}
                                   {isConfirming ? (
                                     <div className="flex items-center gap-1">
@@ -1400,8 +1615,9 @@ export function AgyHarnessControl() {
                       </div>
                       <div className="text-xs text-muted-foreground">
                         <T>
-                          Automatically rolls over to the next account in order when quota drops to
-                          the cutoff or hits 429, keeping your chat session intact.
+                          Gemini, Claude, and ChatGPT eat their queues independently at the same
+                          time: if Claude hits the cutoff on account #1 while Gemini still has
+                          quota, Claude moves to #2 while Gemini keeps using #1.
                         </T>
                       </div>
                     </div>
@@ -1421,7 +1637,8 @@ export function AgyHarnessControl() {
                       </div>
                       <div className="text-muted-foreground">
                         <T>
-                          Switch to the next account once remaining quota is at or below this %.
+                          Switch that model family to the next account once remaining quota is at or
+                          below this %.
                         </T>
                       </div>
                     </div>
@@ -1440,137 +1657,148 @@ export function AgyHarnessControl() {
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                        <GeminiIcon className="size-3.5 shrink-0" />
-                        <ClaudeAI className="size-3.5 shrink-0" />
-                        <T>Google Eating Order (top → bottom)</T>
-                      </div>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleUpdateDrain({ resetCooldowns: true })}
-                      >
-                        <RotateCcwIcon className="size-3.5" />
-                        <span>
-                          <T>Clear cooldowns</T>
-                        </span>
-                      </Button>
-                    </div>
-                    <div className="space-y-1.5">
-                      {snapshot.order.google.map((name, idx) => {
-                        const row = snapshot.accounts.google.find((a) => a.name === name);
-                        const isActive = Boolean(row && row.active_for.length > 0);
-                        return (
-                          <div
-                            key={name}
-                            className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2"
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <span className="font-mono text-xs text-muted-foreground">
-                                #{idx + 1}
-                              </span>
-                              <span className="text-sm font-medium">{name}</span>
-                              {row?.email ? (
-                                <span className="truncate text-xs text-muted-foreground">
-                                  {row.email}
-                                </span>
-                              ) : null}
-                              {isActive ? (
-                                <Badge size="sm" variant="default">
-                                  <T>Eating now</T>
-                                </Badge>
-                              ) : null}
-                            </div>
-                            <div className="flex items-center gap-1">
-                              <Button
-                                size="icon-sm"
-                                variant="ghost"
-                                disabled={idx === 0 || busyAction !== null}
-                                onClick={() => handleMoveInQueue("google", idx, -1)}
-                                aria-label={gt`Move up`}
-                              >
-                                <ArrowUpIcon className="size-3.5" />
-                              </Button>
-                              <Button
-                                size="icon-sm"
-                                variant="ghost"
-                                disabled={
-                                  idx === snapshot.order.google.length - 1 || busyAction !== null
-                                }
-                                onClick={() => handleMoveInQueue("google", idx, 1)}
-                                aria-label={gt`Move down`}
-                              >
-                                <ArrowDownIcon className="size-3.5" />
-                              </Button>
-                            </div>
+                  {(
+                    [
+                      {
+                        family: "gemini" as const,
+                        title: gt`Gemini Eating Order (top → bottom)`,
+                        order: resolveOrderList(snapshot, "gemini"),
+                        accounts: snapshot.accounts.google,
+                        activeName: snapshot.active.gemini,
+                        showResetButton: true,
+                      },
+                      {
+                        family: "claude" as const,
+                        title: gt`Claude Eating Order (top → bottom)`,
+                        order: resolveOrderList(snapshot, "claude"),
+                        accounts: snapshot.accounts.google,
+                        activeName: snapshot.active.claude,
+                        showResetButton: false,
+                      },
+                      {
+                        family: "gpt" as const,
+                        title: gt`ChatGPT / Codex Eating Order (top → bottom)`,
+                        order: resolveOrderList(snapshot, "gpt"),
+                        accounts: snapshot.accounts.codex,
+                        activeName: snapshot.active.gpt,
+                        showResetButton: false,
+                      },
+                    ] as const
+                  ).map((queueSection) => {
+                    if (queueSection.order.length === 0) return null;
+                    return (
+                      <div key={queueSection.family} className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                            {queueSection.family === "gemini" ? (
+                              <GeminiIcon className="size-3.5 shrink-0" />
+                            ) : queueSection.family === "claude" ? (
+                              <ClaudeAI className="size-3.5 shrink-0 text-[#d97757]" />
+                            ) : (
+                              <OpenAI className="size-3.5 shrink-0 text-success" />
+                            )}
+                            <span>{queueSection.title}</span>
                           </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {snapshot.order.codex.length > 0 ? (
-                    <div className="space-y-2">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                        <OpenAI className="size-3.5 shrink-0 text-success" />
-                        <T>ChatGPT / Codex Eating Order (top → bottom)</T>
-                      </div>
-                      <div className="space-y-1.5">
-                        {snapshot.order.codex.map((name, idx) => {
-                          const row = snapshot.accounts.codex.find((a) => a.name === name);
-                          const isActive = Boolean(row && row.active_for.length > 0);
-                          return (
-                            <div
-                              key={`codex:${name}`}
-                              className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2"
+                          {queueSection.showResetButton ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleUpdateDrain({ resetCooldowns: true })}
                             >
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <span className="font-mono text-xs text-muted-foreground">
-                                  #{idx + 1}
-                                </span>
-                                <span className="text-sm font-medium">{name}</span>
-                                {row?.email ? (
-                                  <span className="truncate text-xs text-muted-foreground">
-                                    {row.email}
+                              <RotateCcwIcon className="size-3.5" />
+                              <span>
+                                <T>Clear cooldowns</T>
+                              </span>
+                            </Button>
+                          ) : null}
+                        </div>
+                        <div className="space-y-1.5">
+                          {queueSection.order.map((name, idx) => {
+                            const row = queueSection.accounts.find((a) => a.name === name);
+                            const isFamilyActive = queueSection.activeName === name;
+                            const familyGroupName =
+                              queueSection.family === "gemini"
+                                ? "gemini"
+                                : queueSection.family === "claude"
+                                  ? "claude"
+                                  : "chatgpt";
+                            const familyGroup = row?.groups.find((g) =>
+                              g.label.toLowerCase().includes(familyGroupName),
+                            );
+                            const familyMinPct = familyGroup
+                              ? familyGroup.buckets.reduce<number | null>(
+                                  (best, b) =>
+                                    typeof b.pct === "number"
+                                      ? best === null
+                                        ? b.pct
+                                        : Math.min(best, b.pct)
+                                      : best,
+                                  null,
+                                )
+                              : null;
+                            return (
+                              <div
+                                key={`${queueSection.family}:${name}`}
+                                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2"
+                              >
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <span className="font-mono text-xs text-muted-foreground">
+                                    #{idx + 1}
                                   </span>
-                                ) : null}
-                                {isActive ? (
-                                  <Badge size="sm" variant="default">
-                                    <T>Eating now</T>
-                                  </Badge>
-                                ) : null}
+                                  <span className="text-sm font-medium">{name}</span>
+                                  {familyMinPct !== null ? (
+                                    <span
+                                      className={cn(
+                                        "font-mono text-xs font-medium",
+                                        pctTextColor(familyMinPct),
+                                      )}
+                                    >
+                                      {Math.round(familyMinPct)}%
+                                    </span>
+                                  ) : null}
+                                  {row?.email ? (
+                                    <span className="truncate text-xs text-muted-foreground">
+                                      {row.email}
+                                    </span>
+                                  ) : null}
+                                  {isFamilyActive ? (
+                                    <Badge size="sm" variant="default">
+                                      <T>
+                                        Eating <Var>{queueSection.family.toUpperCase()}</Var>
+                                      </T>
+                                    </Badge>
+                                  ) : null}
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <Button
+                                    size="icon-sm"
+                                    variant="ghost"
+                                    disabled={idx === 0 || busyAction !== null}
+                                    onClick={() => handleMoveInQueue(queueSection.family, idx, -1)}
+                                    aria-label={gt`Move up`}
+                                  >
+                                    <ArrowUpIcon className="size-3.5" />
+                                  </Button>
+                                  <Button
+                                    size="icon-sm"
+                                    variant="ghost"
+                                    disabled={
+                                      idx === queueSection.order.length - 1 || busyAction !== null
+                                    }
+                                    onClick={() => handleMoveInQueue(queueSection.family, idx, 1)}
+                                    aria-label={gt`Move down`}
+                                  >
+                                    <ArrowDownIcon className="size-3.5" />
+                                  </Button>
+                                </div>
                               </div>
-                              <div className="flex items-center gap-1">
-                                <Button
-                                  size="icon-sm"
-                                  variant="ghost"
-                                  disabled={idx === 0 || busyAction !== null}
-                                  onClick={() => handleMoveInQueue("codex", idx, -1)}
-                                  aria-label={gt`Move up`}
-                                >
-                                  <ArrowUpIcon className="size-3.5" />
-                                </Button>
-                                <Button
-                                  size="icon-sm"
-                                  variant="ghost"
-                                  disabled={
-                                    idx === snapshot.order.codex.length - 1 || busyAction !== null
-                                  }
-                                  onClick={() => handleMoveInQueue("codex", idx, 1)}
-                                  aria-label={gt`Move down`}
-                                >
-                                  <ArrowDownIcon className="size-3.5" />
-                                </Button>
-                              </div>
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  ) : null}
+                    );
+                  })}
                 </div>
               ) : null}
             </div>

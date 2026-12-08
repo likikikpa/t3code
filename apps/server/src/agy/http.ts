@@ -367,7 +367,11 @@ const drainRoute = HttpRouter.add(
       cliArgs.push("--cutoff", String(Math.max(0, Math.min(95, Math.round(rawBody.cutoff)))));
     }
     if (Array.isArray(rawBody.order) && rawBody.order.length > 0) {
-      const provider = rawBody.provider === "codex" ? "codex" : "google";
+      const provider =
+        typeof rawBody.provider === "string" &&
+        ["google", "codex", "gemini", "claude", "gpt"].includes(rawBody.provider)
+          ? rawBody.provider
+          : "google";
       const orderList = rawBody.order
         .map((item) => (typeof item === "string" ? item.trim() : ""))
         .filter((item) => item.length > 0);
@@ -1110,11 +1114,44 @@ const cancelLoginRoute = HttpRouter.add(
   }).pipe(Effect.catch((error) => jsonError(error, 502))),
 );
 
+const warmupRoute = HttpRouter.add(
+  "POST",
+  "/api/agy/warmup",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationOperateScope);
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = (yield* request.json.pipe(Effect.orElseSucceed(() => ({})))) as Record<
+      string,
+      unknown
+    >;
+    const profile = typeof rawBody.profile === "string" ? rawBody.profile.trim() : "";
+    const provider =
+      rawBody.provider === "google" || rawBody.provider === "codex" ? rawBody.provider : "auto";
+    const family =
+      typeof rawBody.family === "string" &&
+      ["all", "gemini", "claude", "gpt"].includes(rawBody.family)
+        ? rawBody.family
+        : "all";
+    const warmupAll = rawBody.all === true || profile.length === 0;
+    const cliArgs = ["warmup"];
+    if (profile.length > 0 && !warmupAll) {
+      cliArgs.push(profile);
+    } else {
+      cliArgs.push("--all");
+    }
+    cliArgs.push("--provider", provider, "--family", family);
+    const data = yield* runAgyT3Command(cliArgs, 90_000);
+    const enriched = yield* enrichWithProviderState(data);
+    return yield* jsonOk(enriched);
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
 export const layer = Layer.mergeAll(
   statusRoute,
   limitsRoute,
   switchRoute,
   drainRoute,
+  warmupRoute,
   removeAccountRoute,
   startLoginRoute,
   loginStatusRoute,

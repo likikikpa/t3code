@@ -15,8 +15,20 @@ describe("isClaudeModel", () => {
     expect(isClaudeModel({ modelSlug: "agy/CLAUDE-sonnet", modelName: "Sonnet" })).toBe(true);
   });
 
-  it("returns false for Gemini and other non-Claude models", () => {
+  it("returns false for Gemini, AGY orchestrator models, and other non-Claude models", () => {
     expect(isClaudeModel({ modelSlug: "gemini-4-neon", modelName: "Gemini 4 Neon" })).toBe(false);
+    expect(
+      isClaudeModel({
+        modelSlug: "agy-orchestrator:claude-opus-5-5",
+        modelName: "Orchestrator · Claude Opus 5.5",
+      }),
+    ).toBe(false);
+    expect(
+      isClaudeModel({
+        modelSlug: "agy-orchestrator:gemini-4-neon",
+        modelName: "Orchestrator · Gemini 4 Neon",
+      }),
+    ).toBe(false);
     expect(isClaudeModel({ modelSlug: "gpt-5", modelName: "GPT-5" })).toBe(false);
     expect(isClaudeModel({})).toBe(false);
   });
