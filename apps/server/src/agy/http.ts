@@ -791,7 +791,7 @@ function startAgyOAuthLogin(
     }
 
     const bin = resolveAgyBinary() ?? "agy";
-    const cliArgs = ["--no-color", "t3", "login", "--provider", provider, "--no-browser"];
+    const cliArgs = ["--no-color", "t3", "login", "--provider", provider];
     if (name) {
       cliArgs.push("--name", name);
     }

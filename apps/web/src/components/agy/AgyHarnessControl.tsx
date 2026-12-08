@@ -253,6 +253,8 @@ export function AgyHarnessControl() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncStudio, setSyncStudio] = useState(false);
+  const [addAccountProvider, setAddAccountProvider] = useState<"google" | "codex" | null>(null);
+  const [addProfileName, setAddProfileName] = useState("");
   const [loginState, setLoginState] = useState<AgyOAuthLoginState | null>(null);
   const [copiedLoginUrl, setCopiedLoginUrl] = useState(false);
 
@@ -415,25 +417,36 @@ export function AgyHarnessControl() {
     setBusyAction(null);
   };
 
-  const handleStartGoogleLogin = async () => {
-    setBusyAction("login:google");
+  const handleOpenAddAccount = (provider: "google" | "codex") => {
+    setAddAccountProvider(provider);
+    setAddProfileName("");
+    setError(null);
+    setNotice(null);
+  };
+
+  const handleStartSafeLogin = async (provider: "google" | "codex", rawName: string) => {
+    const cleanName = rawName.trim();
+    const providerLabel = provider === "google" ? gt`Google` : gt`ChatGPT`;
+    setBusyAction(`login:${provider}`);
     setError(null);
     setNotice(null);
     setCopiedLoginUrl(false);
-    // Open the tab synchronously inside the click gesture so popup blockers allow it.
-    const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
     try {
       const data = await agyApiRequest<AgyOAuthLoginState>(
         primaryEnvironmentId,
         "/api/agy/account/login",
         {
           method: "POST",
-          body: { provider: "google" },
+          body: {
+            provider,
+            ...(cleanName ? { name: cleanName } : {}),
+          },
         },
       );
       if (data.status === "done") {
-        if (popup && !popup.closed) popup.close();
         setLoginState(null);
+        setAddAccountProvider(null);
+        setAddProfileName("");
         if (data.snapshot) {
           setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data.snapshot!));
         } else {
@@ -441,33 +454,34 @@ export function AgyHarnessControl() {
         }
         const label = data.profile?.email
           ? `${data.profile.name} (${data.profile.email})`
-          : (data.profile?.name ?? "Google");
-        setNotice(gt`Added Google account ${label}.`);
+          : (data.profile?.name ?? providerLabel);
+        setNotice(gt`Added ${providerLabel} account ${label}.`);
       } else if (data.status === "error") {
-        if (popup && !popup.closed) popup.close();
         setLoginState(null);
-        setError(data.error ?? gt`Google sign-in failed.`);
+        setError(data.error ?? gt`${providerLabel} sign-in failed.`);
       } else {
         setLoginState(data);
-        if (data.url && popup && !popup.closed) {
-          popup.location.replace(data.url);
-          try {
-            popup.opener = null;
-          } catch {
-            // ignore cross-origin restrictions
-          }
-        } else if (popup && !popup.closed) {
-          popup.close();
-        }
+        setAddAccountProvider(provider);
       }
     } catch (err) {
-      if (popup && !popup.closed) popup.close();
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "HTTP 404") {
+        setError(
+          gt`The running AGY Web App server does not have the login route loaded yet. Restart it with "agy stop && agy start" and refresh.`,
+        );
+      } else {
+        setError(msg);
+      }
     }
     setBusyAction(null);
   };
 
   const handleCancelLogin = async () => {
+    if (!loginState?.active) {
+      setAddAccountProvider(null);
+      setAddProfileName("");
+      return;
+    }
     setBusyAction("login:cancel");
     try {
       await agyApiRequest<AgyOAuthLoginState>(
@@ -476,7 +490,9 @@ export function AgyHarnessControl() {
         { method: "POST" },
       );
       setLoginState(null);
-      setNotice(gt`Cancelled Google sign-in.`);
+      setAddAccountProvider(null);
+      setAddProfileName("");
+      setNotice(gt`Cancelled sign-in.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -503,15 +519,18 @@ export function AgyHarnessControl() {
       void agyApiRequest<AgyOAuthLoginState>(primaryEnvironmentId, "/api/agy/account/login")
         .then((data) => {
           if (cancelled) return;
+          const providerLabel = data.provider === "codex" ? gt`ChatGPT` : gt`Google`;
           if (data.status === "done") {
             setLoginState(null);
+            setAddAccountProvider(null);
+            setAddProfileName("");
             if (data.snapshot) {
               setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data.snapshot!));
             }
             const label = data.profile?.email
               ? `${data.profile.name} (${data.profile.email})`
-              : (data.profile?.name ?? "Google");
-            setNotice(gt`Added Google account ${label}.`);
+              : (data.profile?.name ?? providerLabel);
+            setNotice(gt`Added ${providerLabel} account ${label}.`);
             if (!data.snapshot) {
               void agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/limits")
                 .then((limits) => {
@@ -521,7 +540,7 @@ export function AgyHarnessControl() {
             }
           } else if (data.status === "error") {
             setLoginState(null);
-            setError(data.error ?? gt`Google sign-in failed.`);
+            setError(data.error ?? gt`${providerLabel} sign-in failed.`);
           } else if (data.status === "cancelled" || !data.active) {
             setLoginState(null);
           } else if (data.url && data.url !== loginState.url) {
@@ -639,16 +658,10 @@ export function AgyHarnessControl() {
                   size="sm"
                   variant="default"
                   disabled={busyAction !== null || Boolean(loginState?.active)}
-                  onClick={() => void handleStartGoogleLogin()}
+                  onClick={() => handleOpenAddAccount("google")}
                 >
                   <UserPlusIcon className="size-3.5" />
-                  <span>
-                    {busyAction === "login:google"
-                      ? gt`Starting…`
-                      : loginState?.active
-                        ? gt`Signing in…`
-                        : gt`Add Google`}
-                  </span>
+                  <span>{loginState?.active ? gt`Signing in…` : gt`Add Google`}</span>
                 </Button>
                 <Button
                   size="sm"
@@ -690,58 +703,173 @@ export function AgyHarnessControl() {
                 </div>
               ) : null}
 
-              {loginState?.active ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/35 bg-primary/10 p-3 text-xs">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <Loader2Icon className="size-4 shrink-0 animate-spin text-primary" />
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="font-medium text-foreground">
-                        <T>Waiting for Google sign-in in your browser…</T>
-                      </div>
-                      <div className="text-muted-foreground">
-                        <T>
-                          Pick the Google account you want to add. It will appear here automatically
-                          once approved.
-                        </T>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    {loginState.url ? (
-                      <a
-                        href={loginState.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-                      >
-                        <ExternalLinkIcon className="size-3.5" />
-                        <span>
-                          <T>Open Sign-In</T>
-                        </span>
-                      </a>
-                    ) : null}
-                    {loginState.url ? (
-                      <Button size="sm" variant="outline" onClick={() => void handleCopyLoginUrl()}>
-                        {copiedLoginUrl ? (
-                          <CheckIcon className="size-3.5 text-success" />
+              {addAccountProvider !== null || loginState?.active ? (
+                <div className="space-y-3 rounded-lg border border-primary/35 bg-primary/5 p-3.5 text-xs">
+                  {(() => {
+                    const activeProvider = loginState?.active
+                      ? loginState.provider
+                      : (addAccountProvider ?? "google");
+                    const isGoogle = activeProvider === "google";
+                    const isStarting = busyAction === `login:${activeProvider}`;
+                    return (
+                      <>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                              {isGoogle ? (
+                                <GeminiIcon className="size-3.5 shrink-0" />
+                              ) : (
+                                <OpenAI className="size-3.5 shrink-0 text-success" />
+                              )}
+                              <span>
+                                {isGoogle
+                                  ? gt`Add Extra Google Account (Safe OAuth)`
+                                  : gt`Add Extra ChatGPT Account (Safe OAuth)`}
+                              </span>
+                            </div>
+                            <ul className="space-y-0.5 text-2xs text-muted-foreground">
+                              <li className="text-success">
+                                {isGoogle
+                                  ? gt`Isolated profile. Never touches existing accounts or Android Studio.`
+                                  : gt`Isolated profile. Never touches existing accounts or Codex CLI.`}
+                              </li>
+                              <li>
+                                {isGoogle
+                                  ? gt`Forces Google account picker and blocks duplicate emails.`
+                                  : gt`Opens ChatGPT OAuth sign-in and blocks duplicate emails.`}
+                              </li>
+                              <li>
+                                <T>Keeps your current chat and active account untouched.</T>
+                              </li>
+                            </ul>
+                          </div>
+                          {!loginState?.active ? (
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              aria-label={gt`Close add account panel`}
+                              onClick={() => setAddAccountProvider(null)}
+                            >
+                              <XIcon className="size-3.5" />
+                            </Button>
+                          ) : null}
+                        </div>
+
+                        {loginState?.active ? (
+                          <div className="space-y-2.5 border-t border-border/60 pt-2.5">
+                            <div className="flex items-center gap-2 font-medium text-foreground">
+                              <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />
+                              <span>
+                                {isGoogle
+                                  ? gt`Waiting for Google sign-in in your browser…`
+                                  : gt`Waiting for ChatGPT sign-in in your browser…`}
+                              </span>
+                            </div>
+                            {loginState.url ? (
+                              <div className="space-y-1.5">
+                                <div className="text-2xs text-muted-foreground">
+                                  <T>
+                                    OAuth URL (copy into another browser profile or incognito if
+                                    needed):
+                                  </T>
+                                </div>
+                                <div className="max-h-16 overflow-x-auto break-all rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5 font-mono text-2xs text-foreground select-all">
+                                  {loginState.url}
+                                </div>
+                              </div>
+                            ) : null}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {loginState.url ? (
+                                <a
+                                  href={loginState.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+                                >
+                                  <ExternalLinkIcon className="size-3.5" />
+                                  <span>
+                                    <T>Open Sign-In</T>
+                                  </span>
+                                </a>
+                              ) : null}
+                              {loginState.url ? (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => void handleCopyLoginUrl()}
+                                >
+                                  {copiedLoginUrl ? (
+                                    <CheckIcon className="size-3.5 text-success" />
+                                  ) : (
+                                    <CopyIcon className="size-3.5" />
+                                  )}
+                                  <span>{copiedLoginUrl ? gt`Copied` : gt`Copy link`}</span>
+                                </Button>
+                              ) : null}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={busyAction === "login:cancel"}
+                                onClick={() => void handleCancelLogin()}
+                              >
+                                <XIcon className="size-3.5" />
+                                <span>
+                                  <T>Cancel Login</T>
+                                </span>
+                              </Button>
+                            </div>
+                          </div>
                         ) : (
-                          <CopyIcon className="size-3.5" />
+                          <form
+                            className="space-y-2.5 border-t border-border/60 pt-2.5"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              void handleStartSafeLogin(activeProvider, addProfileName);
+                            }}
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <label
+                                htmlFor="agy-add-profile-name"
+                                className="shrink-0 font-medium text-foreground"
+                              >
+                                <T>Profile name:</T>
+                              </label>
+                              <input
+                                id="agy-add-profile-name"
+                                type="text"
+                                value={addProfileName}
+                                onChange={(event) => setAddProfileName(event.target.value)}
+                                placeholder={gt`Optional (leave blank to auto-name from email)`}
+                                disabled={isStarting}
+                                className="h-8 min-w-48 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button size="sm" type="submit" disabled={busyAction !== null}>
+                                {isStarting ? (
+                                  <Loader2Icon className="size-3.5 animate-spin" />
+                                ) : (
+                                  <ExternalLinkIcon className="size-3.5" />
+                                )}
+                                <span>
+                                  {isStarting ? gt`Opening browser…` : gt`Start Safe Browser Login`}
+                                </span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                type="button"
+                                variant="ghost"
+                                disabled={busyAction !== null}
+                                onClick={() => setAddAccountProvider(null)}
+                              >
+                                <T>Cancel</T>
+                              </Button>
+                            </div>
+                          </form>
                         )}
-                        <span>{copiedLoginUrl ? gt`Copied` : gt`Copy link`}</span>
-                      </Button>
-                    ) : null}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={busyAction === "login:cancel"}
-                      onClick={() => void handleCancelLogin()}
-                    >
-                      <XIcon className="size-3.5" />
-                      <span>
-                        <T>Cancel</T>
-                      </span>
-                    </Button>
-                  </div>
+                      </>
+                    );
+                  })()}
                 </div>
               ) : null}
 
@@ -1095,7 +1223,6 @@ export function AgyHarnessControl() {
 
                   {accountSections.map(({ key, title }) => {
                     const rows = snapshot?.accounts[key] ?? [];
-                    if (rows.length === 0 && key !== "google") return null;
                     return (
                       <div key={`acct:${key}`} className="space-y-2">
                         <div className="flex items-center justify-between gap-2">
@@ -1110,26 +1237,35 @@ export function AgyHarnessControl() {
                             )}
                             <span>{title}</span>
                           </div>
-                          {key === "google" ? (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={busyAction !== null || Boolean(loginState?.active)}
-                              onClick={() => void handleStartGoogleLogin()}
-                            >
-                              <UserPlusIcon className="size-3.5" />
-                              <span>
-                                {loginState?.active ? gt`Signing in…` : gt`Add Google account`}
-                              </span>
-                            </Button>
-                          ) : null}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyAction !== null || Boolean(loginState?.active)}
+                            onClick={() => handleOpenAddAccount(key)}
+                          >
+                            <UserPlusIcon className="size-3.5" />
+                            <span>
+                              {loginState?.active
+                                ? gt`Signing in…`
+                                : key === "google"
+                                  ? gt`Add Google account`
+                                  : gt`Add ChatGPT account`}
+                            </span>
+                          </Button>
                         </div>
                         {rows.length === 0 ? (
                           <div className="rounded-lg border border-dashed border-border/70 bg-muted/20 p-4 text-center text-xs text-muted-foreground">
-                            <T>
-                              No Google accounts connected yet. Click &ldquo;Add Google
-                              account&rdquo; to sign in with Google.
-                            </T>
+                            {key === "google" ? (
+                              <T>
+                                No Google accounts connected yet. Click &ldquo;Add Google
+                                account&rdquo; to sign in with Google.
+                              </T>
+                            ) : (
+                              <T>
+                                No ChatGPT accounts connected yet. Click &ldquo;Add ChatGPT
+                                account&rdquo; or import from Codex CLI.
+                              </T>
+                            )}
                           </div>
                         ) : null}
                         <div className="space-y-2">
