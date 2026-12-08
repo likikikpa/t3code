@@ -94,10 +94,20 @@ function resolveAgyBinary(
 ): string | null {
   const envBin = process.env.AGY_BIN?.trim();
   const home = NodeOS.homedir();
+  const moduleDir = typeof import.meta.dirname === "string" ? import.meta.dirname : null;
+  const workspaceParents = moduleDir
+    ? [
+        // When nested at <agy-harness>/packages/t3code/apps/server/dist
+        NodePath.resolve(moduleDir, "..", "..", "..", "..", "..", "agy"),
+        // When nested at <agy-harness>/packages/t3code/apps/server/src/agy
+        NodePath.resolve(moduleDir, "..", "..", "..", "..", "..", "..", "agy"),
+      ]
+    : [];
   const candidates =
     platform === "win32"
       ? [
           ...(envBin ? [envBin] : []),
+          ...workspaceParents,
           NodePath.join(home, "agy-harness", "agy"),
           NodePath.join(home, ".local", "bin", "agy"),
           NodePath.join(home, ".local", "bin", "agy.cmd"),
@@ -105,6 +115,7 @@ function resolveAgyBinary(
         ]
       : [
           ...(envBin ? [envBin] : []),
+          ...workspaceParents,
           NodePath.join(home, ".local", "bin", "agy"),
           NodePath.join(home, "agy-harness", "agy"),
           "/usr/local/bin/agy",
