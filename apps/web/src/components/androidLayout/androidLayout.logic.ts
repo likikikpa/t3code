@@ -21,48 +21,75 @@ function boundsArea(bounds: AndroidViewBounds): number {
   return Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
 }
 
-interface HitCandidate {
-  readonly node: AndroidViewNode;
-  readonly depth: number;
+function isMeaningfulHit(node: AndroidViewNode): boolean {
+  return Boolean(
+    node.text.trim() ||
+    node.contentDesc.trim() ||
+    node.hint.trim() ||
+    node.shortId ||
+    node.clickable ||
+    node.focusable ||
+    node.checkable ||
+    node.scrollable,
+  );
+}
+
+interface ChildHitBranch {
+  readonly hits: AndroidViewNode[];
+  readonly meaningful: boolean;
   readonly area: number;
+  readonly index: number;
 }
 
-function collectHitsAll(
-  node: AndroidViewNode,
-  x: number,
-  y: number,
-  depth: number,
-  order: { value: number },
-  out: Array<HitCandidate & { readonly order: number }>,
-): void {
-  if (!boundsContain(node.bounds, x, y)) return;
-  const area = boundsArea(node.bounds);
-  if (area > 0) {
-    out.push({ node, depth, area, order: order.value++ });
+function collectPaintOrderHits(node: AndroidViewNode, x: number, y: number): AndroidViewNode[] {
+  if (!boundsContain(node.bounds, x, y)) return [];
+  const branches: ChildHitBranch[] = [];
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i];
+    if (!child || !boundsContain(child.bounds, x, y)) continue;
+    const hits = collectPaintOrderHits(child, x, y);
+    if (hits.length === 0) continue;
+    branches.push({
+      hits,
+      meaningful: hits.length > 1 || isMeaningfulHit(child),
+      area: boundsArea(child.bounds),
+      index: i,
+    });
   }
-  for (const child of node.children) {
-    collectHitsAll(child, x, y, depth + 1, order, out);
+  branches.sort((a, b) => {
+    if (a.meaningful !== b.meaningful) return a.meaningful ? -1 : 1;
+    // Meaningful sibling subtrees follow Android paint order (later sibling is drawn on top,
+    // e.g. an opaque sub-screen or dialog occluding a ViewPager behind it).
+    if (a.meaningful) return b.index - a.index;
+    // Empty decorative leaves prefer the tighter bounds first, then paint order.
+    if (a.area !== b.area) return a.area - b.area;
+    return b.index - a.index;
+  });
+
+  const out: AndroidViewNode[] = [];
+  for (const branch of branches) {
+    for (const hit of branch.hits) out.push(hit);
   }
+  if (boundsArea(node.bounds) > 0) {
+    out.push(node);
+  }
+  return out;
 }
 
-/** Returns all non-empty nodes containing the pixel point, ordered deepest & smallest first. */
+/**
+ * Returns all non-empty nodes containing the pixel point, ordered topmost painted view first.
+ * Children precede their parent, and later painted sibling subtrees occlude earlier ones.
+ */
 export function hitTestAndroidViewsAll(
   root: AndroidViewNode | null,
   pxX: number,
   pxY: number,
 ): AndroidViewNode[] {
   if (root === null) return [];
-  const hits: Array<HitCandidate & { readonly order: number }> = [];
-  collectHitsAll(root, pxX, pxY, 0, { value: 0 }, hits);
-  hits.sort((a, b) => {
-    if (a.depth !== b.depth) return b.depth - a.depth;
-    if (a.area !== b.area) return a.area - b.area;
-    return b.order - a.order;
-  });
-  return hits.map((hit) => hit.node);
+  return collectPaintOrderHits(root, pxX, pxY);
 }
 
-/** Returns the deepest, smallest, non-empty node whose bounds contain the pixel point. */
+/** Returns the topmost painted non-empty node whose bounds contain the pixel point. */
 export function hitTestAndroidView(
   root: AndroidViewNode | null,
   pxX: number,
@@ -131,12 +158,66 @@ function isFrameworkResourceId(resourceId: string): boolean {
   return resourceId.startsWith("android:id/") || resourceId.startsWith("com.android.systemui:id/");
 }
 
-/** Extracts ancestor short IDs (closest first) and nearby screen texts for source resolution. */
+function isComposeHostNode(node: AndroidViewNode): boolean {
+  return (
+    node.shortClass === "ComposeView" ||
+    node.className.includes("ComposeView") ||
+    node.className.includes("AndroidComposeView")
+  );
+}
+
+/** Collects distinct visible text/contentDesc/hint strings from descendants of `node`. */
+export function extractDescendantTexts(node: AndroidViewNode, limit = 12): string[] {
+  const texts: string[] = [];
+  const seen = new Set<string>(
+    [node.text, node.contentDesc, node.hint].map((value) => value.trim()).filter(Boolean),
+  );
+  const addText = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0 || trimmed.length > 140 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    texts.push(trimmed);
+  };
+  const stack: AndroidViewNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) {
+    const child = node.children[i];
+    if (child) stack.push(child);
+  }
+  while (stack.length > 0 && texts.length < limit) {
+    const current = stack.pop();
+    if (!current) break;
+    addText(current.text);
+    addText(current.contentDesc);
+    addText(current.hint);
+    for (let i = current.children.length - 1; i >= 0; i--) {
+      const child = current.children[i];
+      if (child) stack.push(child);
+    }
+  }
+  return texts;
+}
+
+export interface AndroidResolveContext {
+  readonly ancestorIds: string[];
+  readonly descendantTexts: string[];
+  readonly nearbyTexts: string[];
+  readonly siblingTexts: string[];
+  readonly inCompose: boolean;
+}
+
+/**
+ * Extracts ancestor short IDs (closest first), clicked container descendant texts,
+ * immediate row sibling texts (for textless switches/icons), active-screen sibling texts,
+ * and whether the node is hosted inside a Jetpack Compose view.
+ */
 export function extractResolveContext(
   root: AndroidViewNode | null,
   node: AndroidViewNode,
-): { readonly ancestorIds: string[]; readonly siblingTexts: string[] } {
+): AndroidResolveContext {
   const breadcrumb = getNodeBreadcrumb(root, node.id);
+  const composeHostIndex = breadcrumb.findIndex((entry) => isComposeHostNode(entry));
+  const inCompose = composeHostIndex >= 0;
+
   const ancestorIds: string[] = [];
   const seenAncestors = new Set<string>();
   for (let i = breadcrumb.length - 2; i >= 0; i--) {
@@ -148,42 +229,84 @@ export function extractResolveContext(
     }
   }
 
-  const siblingTexts: string[] = [];
-  const seenTexts = new Set<string>(
-    [node.text, node.contentDesc, node.hint].map((value) => value.trim()).filter(Boolean),
-  );
-  const addText = (candidate: string) => {
-    const trimmed = candidate.trim();
-    if (trimmed.length < 2 || trimmed.length > 80 || seenTexts.has(trimmed)) return;
-    seenTexts.add(trimmed);
-    siblingTexts.push(trimmed);
-  };
-  const collectSubtreeTexts = (subtree: AndroidViewNode) => {
+  const descendantTexts = extractDescendantTexts(node, 12);
+  const hasOwnText = Boolean(node.text.trim() || node.contentDesc.trim() || node.hint.trim());
+
+  const collectScopedTexts = (
+    subtree: AndroidViewNode,
+    excludeId: string,
+    limit: number,
+    minLen: number,
+    seedSeen?: ReadonlySet<string>,
+  ): string[] => {
+    const result: string[] = [];
+    const seen = new Set<string>(seedSeen);
+    const addText = (candidate: string) => {
+      const trimmed = candidate.trim();
+      if (trimmed.length < minLen || trimmed.length > 100 || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      result.push(trimmed);
+    };
     const stack: AndroidViewNode[] = [subtree];
-    while (stack.length > 0 && siblingTexts.length < 16) {
+    while (stack.length > 0 && result.length < limit) {
       const current = stack.pop();
       if (!current) break;
-      if (current.id !== node.id) {
-        addText(current.text);
-        addText(current.contentDesc);
-        addText(current.hint);
-      }
+      if (current.id === excludeId) continue;
+      addText(current.text);
+      addText(current.contentDesc);
+      addText(current.hint);
       for (let i = current.children.length - 1; i >= 0; i--) {
         const child = current.children[i];
         if (child) stack.push(child);
       }
     }
+    return result;
   };
 
-  // Prefer closest parent/grandparent subtrees first, then full root.
-  for (let i = breadcrumb.length - 2; i >= 0 && siblingTexts.length < 16; i--) {
+  // For textless leaf controls (e.g. a Switch or icon button inside a Row), grab the immediate
+  // row's texts without walking up to the whole screen.
+  const nearbyTexts: string[] = [];
+  if (!hasOwnText && descendantTexts.length === 0 && !node.shortId) {
+    const stopIndex = inCompose ? composeHostIndex : 0;
+    for (let i = breadcrumb.length - 2; i >= stopIndex && i >= breadcrumb.length - 4; i--) {
+      const ancestor = breadcrumb[i];
+      if (!ancestor) continue;
+      if (ancestor.scrollable || ancestor.bounds.height > 460) break;
+      const rowTexts = collectScopedTexts(ancestor, node.id, 8, 2);
+      if (rowTexts.length > 0 && rowTexts.length <= 6) {
+        nearbyTexts.push(...rowTexts);
+        break;
+      }
+    }
+  }
+
+  // Collect broader screen context texts while staying inside the active ComposeView or
+  // screen container so occluded ViewPager siblings behind a sub-screen don't pollute context.
+  const siblingTexts: string[] = [];
+  const seenTexts = new Set<string>(
+    [node.text, node.contentDesc, node.hint, ...descendantTexts]
+      .map((value) => value.trim())
+      .filter(Boolean),
+  );
+  const stopAtIndex = inCompose ? composeHostIndex : 0;
+  for (let i = breadcrumb.length - 2; i >= stopAtIndex && siblingTexts.length < 16; i--) {
     const ancestor = breadcrumb[i];
-    if (ancestor) collectSubtreeTexts(ancestor);
+    if (!ancestor) continue;
+    const added = collectScopedTexts(ancestor, node.id, 16 - siblingTexts.length, 2, seenTexts);
+    for (const value of added) {
+      seenTexts.add(value);
+      siblingTexts.push(value);
+    }
+    // Once we have enough texts from an enclosing screen container (e.g. ScrollView/subScreen),
+    // avoid walking above it into sibling tabs/screens.
+    if (siblingTexts.length >= 6 && (ancestor.scrollable || ancestor.shortId)) break;
   }
-  if (root && siblingTexts.length < 16) {
-    collectSubtreeTexts(root);
+  if (!inCompose && root && siblingTexts.length === 0) {
+    const added = collectScopedTexts(root, node.id, 16, 2, seenTexts);
+    siblingTexts.push(...added);
   }
-  return { ancestorIds, siblingTexts };
+
+  return { ancestorIds, descendantTexts, nearbyTexts, siblingTexts, inCompose };
 }
 
 export function resolveAndroidResourceToken(
@@ -328,6 +451,12 @@ export function formatLiveViewAiLink(input: {
   if (node.contentDesc)
     lines.push(`- content-desc: "${truncate(node.contentDesc, MAX_VALUE_CHARS)}"`);
   if (node.hint) lines.push(`- hint: "${truncate(node.hint, MAX_VALUE_CHARS)}"`);
+  if (!node.text && !node.contentDesc && !node.hint) {
+    const childTexts = extractDescendantTexts(node, 4);
+    if (childTexts.length > 0) {
+      lines.push(`- child-text: "${truncate(childTexts.join(" · "), MAX_VALUE_CHARS)}"`);
+    }
+  }
   const { bounds } = node;
   lines.push(
     `- bounds: [${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}] (${bounds.width}×${bounds.height}px)`,
@@ -458,13 +587,19 @@ export function buildLiveViewAnnotation(input: {
   const pageTitle = focusedActivity ? `Android Live · ${focusedActivity}` : "Android Live Device";
   const pageUrl = `android://device/${encodeURIComponent(focusedActivity || node.packageName || "screen")}`;
 
+  const childTexts =
+    !node.text && !node.contentDesc && !node.hint ? extractDescendantTexts(node, 4) : [];
   const primary = node.shortId
     ? `${node.shortClass}#${node.shortId}`
     : node.text
       ? `${node.shortClass} "${truncate(node.text, 18)}"`
       : node.contentDesc
         ? `${node.shortClass} "${truncate(node.contentDesc, 18)}"`
-        : node.shortClass || "View";
+        : node.hint
+          ? `${node.shortClass} "${truncate(node.hint, 18)}"`
+          : childTexts[0]
+            ? `${node.shortClass} "${truncate(childTexts[0], 18)}"`
+            : node.shortClass || "View";
   const location = top ? `${fileBasename(top.relativePath)}:${top.startLine}` : null;
   const comment = formatChipLabel(primary, location);
 
@@ -485,6 +620,9 @@ export function buildLiveViewAnnotation(input: {
     metaLines.push(`content-desc: "${truncate(node.contentDesc, MAX_VALUE_CHARS)}"`);
   }
   if (node.hint) metaLines.push(`hint: "${truncate(node.hint, MAX_VALUE_CHARS)}"`);
+  if (childTexts.length > 0) {
+    metaLines.push(`child-text: "${truncate(childTexts.join(" · "), MAX_VALUE_CHARS)}"`);
+  }
   const { bounds } = node;
   metaLines.push(
     `bounds: [${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}] (${bounds.width}×${bounds.height}px)`,
@@ -725,6 +863,12 @@ export function buildMultiLiveViewAnnotation(input: {
       metaLines.push(`content-desc: "${truncate(node.contentDesc, MAX_VALUE_CHARS)}"`);
     }
     if (node.hint) metaLines.push(`hint: "${truncate(node.hint, MAX_VALUE_CHARS)}"`);
+    if (!node.text && !node.contentDesc && !node.hint) {
+      const childTexts = extractDescendantTexts(node, 4);
+      if (childTexts.length > 0) {
+        metaLines.push(`child-text: "${truncate(childTexts.join(" · "), MAX_VALUE_CHARS)}"`);
+      }
+    }
     const { bounds } = node;
     metaLines.push(
       `bounds: [${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}] (${bounds.width}×${bounds.height}px)`,

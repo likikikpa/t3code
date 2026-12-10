@@ -111,6 +111,9 @@ export interface AndroidResolveRequest {
   readonly activityName?: string;
   readonly ancestorIds?: ReadonlyArray<string>;
   readonly siblingTexts?: ReadonlyArray<string>;
+  readonly descendantTexts?: ReadonlyArray<string>;
+  readonly nearbyTexts?: ReadonlyArray<string>;
+  readonly inCompose?: boolean;
 }
 
 export type AndroidDeviceActionKind =

@@ -438,12 +438,12 @@ describe("Android component annotation builders", () => {
 });
 
 describe("hitTestAndroidViewsAll", () => {
-  it("returns all overlapping nodes ordered deepest and smallest first", () => {
+  it("returns all overlapping nodes ordered topmost painted view first", () => {
     const hits = hitTestAndroidViewsAll(root, 150, 220);
     expect(hits.map((node) => node.id)).toEqual(["0.0.1", "0.0", "0"]);
   });
 
-  it("orders smaller overlapping siblings ahead of larger ones at the same depth", () => {
+  it("orders smaller overlapping decorative leaves ahead of larger ones", () => {
     const big = viewNode("a", "View", bounds(0, 0, 500, 500));
     const small = viewNode("b", "View", bounds(100, 100, 200, 200));
     const parent = viewNode("p", "FrameLayout", bounds(0, 0, 500, 500), {}, [big, small]);
@@ -452,6 +452,57 @@ describe("hitTestAndroidViewsAll", () => {
       "a",
       "p",
     ]);
+  });
+
+  it("never clicks through a later-painted overlay sub-screen into a deeper hidden ViewPager", () => {
+    // Mirrors Mestrict activity_main.xml: FrameLayout > [ViewPager#pager (deeper), LinearLayout#subScreen (on top)]
+    const hiddenLeaf = viewNode("pager.deep.card", "View", bounds(30, 600, 1050, 840), {
+      clickable: true,
+    });
+    const hiddenWrap3 = viewNode("pager.w3", "View", bounds(0, 0, 1080, 2000), {}, [hiddenLeaf]);
+    const hiddenWrap2 = viewNode("pager.w2", "View", bounds(0, 0, 1080, 2000), {}, [hiddenWrap3]);
+    const hiddenCompose = viewNode("pager.compose", "ComposeView", bounds(0, 0, 1080, 2000), {}, [
+      hiddenWrap2,
+    ]);
+    const pager = viewNode(
+      "pager",
+      "ViewPager",
+      bounds(0, 0, 1080, 2000),
+      { shortId: "pager", resourceId: "com.mestrict.app:id/pager" },
+      [hiddenCompose],
+    );
+
+    const visibleText = viewNode("sub.text", "TextView", bounds(60, 650, 900, 760), {
+      text: "Locked by Strict mode",
+    });
+    const visibleBanner = viewNode(
+      "sub.banner",
+      "View",
+      bounds(45, 620, 1035, 820),
+      { clickable: true },
+      [visibleText],
+    );
+    const subCompose = viewNode("sub.compose", "ComposeView", bounds(0, 0, 1080, 2000), {}, [
+      visibleBanner,
+    ]);
+    const subScreen = viewNode(
+      "sub",
+      "LinearLayout",
+      bounds(0, 0, 1080, 2000),
+      { shortId: "subScreen", resourceId: "com.mestrict.app:id/subScreen" },
+      [subCompose],
+    );
+    const frame = viewNode("root", "FrameLayout", bounds(0, 0, 1080, 2000), {}, [pager, subScreen]);
+
+    // Clicking on the banner padding (outside visibleText, inside both visibleBanner and deeper hiddenLeaf)
+    const hits = hitTestAndroidViewsAll(frame, 50, 630);
+    expect(hits[0]?.id).toBe("sub.banner");
+    expect(hits.findIndex((node) => node.id === "sub.banner")).toBeLessThan(
+      hits.findIndex((node) => node.id === "pager.deep.card"),
+    );
+
+    // Clicking directly on the text hits visibleText first
+    expect(hitTestAndroidView(frame, 100, 700)?.id).toBe("sub.text");
   });
 });
 
@@ -505,6 +556,81 @@ describe("extractResolveContext", () => {
     expect(ctx.ancestorIds).toEqual(["login_card"]);
     expect(ctx.siblingTexts).toContain("Sign in");
     expect(ctx.siblingTexts).not.toContain("Submit");
+    expect(ctx.inCompose).toBe(false);
+  });
+
+  it("extracts descendantTexts and inCompose for a Compose card without leaking hidden pager texts", () => {
+    const title = viewNode("c.card.t1", "TextView", bounds(60, 100, 800, 160), {
+      text: "Focus extras",
+    });
+    const sub = viewNode("c.card.t2", "TextView", bounds(60, 170, 900, 230), {
+      text: "Configure emergency call and mid-session breaks.",
+    });
+    const card = viewNode("c.card", "View", bounds(40, 80, 1040, 260), { clickable: true }, [
+      title,
+      sub,
+    ]);
+    const otherHeader = viewNode("c.hdr", "TextView", bounds(40, 20, 400, 60), {
+      text: "Focus timer",
+    });
+    const compose = viewNode(
+      "c.host",
+      "ComposeView",
+      bounds(0, 0, 1080, 1920),
+      { className: "androidx.compose.ui.platform.ComposeView" },
+      [otherHeader, card],
+    );
+    const hiddenTabText = viewNode("hidden.t", "TextView", bounds(0, 0, 400, 60), {
+      text: "Hidden Home Screen Text",
+    });
+    const screenRoot = viewNode("root", "FrameLayout", bounds(0, 0, 1080, 1920), {}, [
+      hiddenTabText,
+      compose,
+    ]);
+
+    const ctx = extractResolveContext(screenRoot, card);
+    expect(ctx.inCompose).toBe(true);
+    expect(ctx.descendantTexts).toEqual([
+      "Focus extras",
+      "Configure emergency call and mid-session breaks.",
+    ]);
+    expect(ctx.nearbyTexts).toEqual([]);
+    expect(ctx.siblingTexts).toContain("Focus timer");
+    expect(ctx.siblingTexts).not.toContain("Hidden Home Screen Text");
+
+    // Also verify buildLiveViewAnnotation uses descendant text in chip label & child-text metadata
+    const ann = buildLiveViewAnnotation({
+      node: card,
+      breadcrumb: getNodeBreadcrumb(screenRoot, card.id),
+      matches: [],
+    });
+    expect(ann.comment).toBe('View "Focus extras"');
+    expect(ann.elements[0]?.element.styles).toContain(
+      'child-text: "Focus extras · Configure emergency call and mid-session breaks."',
+    );
+  });
+
+  it("extracts nearbyTexts from the immediate row for a textless Compose Switch", () => {
+    const rowLabel = viewNode("r.lbl", "TextView", bounds(40, 320, 600, 380), {
+      text: "Strict mode",
+    });
+    const toggle = viewNode("r.sw", "View", bounds(820, 310, 960, 390), {
+      clickable: true,
+      checkable: true,
+    });
+    const row = viewNode("r", "View", bounds(20, 300, 1060, 420), {}, [rowLabel, toggle]);
+    const compose = viewNode(
+      "c",
+      "ComposeView",
+      bounds(0, 0, 1080, 1920),
+      { className: "androidx.compose.ui.platform.ComposeView" },
+      [row],
+    );
+
+    const ctx = extractResolveContext(compose, toggle);
+    expect(ctx.inCompose).toBe(true);
+    expect(ctx.descendantTexts).toEqual([]);
+    expect(ctx.nearbyTexts).toEqual(["Strict mode"]);
   });
 });
 

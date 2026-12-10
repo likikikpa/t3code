@@ -346,7 +346,10 @@ export function AndroidLiveDevice(props: AndroidLiveDeviceProps) {
       node.hint,
       node.className,
       activity ?? "",
+      context.inCompose ? "1" : "0",
       context.ancestorIds.join(","),
+      context.descendantTexts.slice(0, 6).join("|"),
+      context.nearbyTexts.slice(0, 4).join("|"),
       context.siblingTexts.slice(0, 6).join("|"),
     ].join("\u0000");
     const cached = matchCacheRef.current.get(key);
@@ -361,7 +364,10 @@ export function AndroidLiveDevice(props: AndroidLiveDeviceProps) {
       ...(node.packageName ? { packageName: node.packageName } : {}),
       ...(activity ? { activityName: activity } : {}),
       ...(context.ancestorIds.length > 0 ? { ancestorIds: context.ancestorIds } : {}),
+      ...(context.descendantTexts.length > 0 ? { descendantTexts: context.descendantTexts } : {}),
+      ...(context.nearbyTexts.length > 0 ? { nearbyTexts: context.nearbyTexts } : {}),
       ...(context.siblingTexts.length > 0 ? { siblingTexts: context.siblingTexts } : {}),
+      ...(context.inCompose ? { inCompose: true } : {}),
     }).then((result): ReadonlyArray<AndroidSourceMatch> => {
       if (result.ok) return result.data.matches;
       matchCacheRef.current.delete(key);
