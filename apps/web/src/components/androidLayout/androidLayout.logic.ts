@@ -1,0 +1,329 @@
+import type {
+  AndroidSourceMatch,
+  AndroidViewBounds,
+  AndroidViewNode,
+  ComposeEntry,
+  XmlLayoutNode,
+} from "./androidLayoutApi";
+
+interface TreeNode<T> {
+  readonly id: string;
+  readonly children: ReadonlyArray<T>;
+}
+function boundsContain(bounds: AndroidViewBounds, x: number, y: number): boolean {
+  return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
+}
+
+function boundsArea(bounds: AndroidViewBounds): number {
+  return Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
+}
+
+interface HitCandidate {
+  readonly node: AndroidViewNode;
+  readonly depth: number;
+  readonly area: number;
+}
+
+function isBetterHit(candidate: HitCandidate, current: HitCandidate | null): boolean {
+  if (current === null) return true;
+  if (candidate.depth !== current.depth) return candidate.depth > current.depth;
+  // Same depth: smaller box wins; on a tie, the later sibling is drawn on top.
+  return candidate.area <= current.area;
+}
+
+function collectHit(
+  node: AndroidViewNode,
+  x: number,
+  y: number,
+  depth: number,
+): HitCandidate | null {
+  if (!boundsContain(node.bounds, x, y)) return null;
+  const area = boundsArea(node.bounds);
+  let best: HitCandidate | null = area > 0 ? { node, depth, area } : null;
+  for (const child of node.children) {
+    const hit = collectHit(child, x, y, depth + 1);
+    if (hit !== null && isBetterHit(hit, best)) {
+      best = hit;
+    }
+  }
+  return best;
+}
+
+/** Returns the deepest, smallest, non-empty node whose bounds contain the pixel point. */
+export function hitTestAndroidView(
+  root: AndroidViewNode | null,
+  pxX: number,
+  pxY: number,
+): AndroidViewNode | null {
+  if (root === null) return null;
+  return collectHit(root, pxX, pxY, 0)?.node ?? null;
+}
+
+export function findNodeById<T extends TreeNode<T>>(root: T | null, id: string): T | null {
+  if (root === null) return null;
+  if (root.id === id) return root;
+  for (const child of root.children) {
+    const found = findNodeById(child, id);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function findPath<T extends TreeNode<T>>(node: T, targetId: string): T[] | null {
+  if (node.id === targetId) return [node];
+  for (const child of node.children) {
+    const path = findPath(child, targetId);
+    if (path !== null) return [node, ...path];
+  }
+  return null;
+}
+
+/** Root-to-target chain (inclusive). Empty when the target is not in the tree. */
+export function getNodeBreadcrumb<T extends TreeNode<T>>(root: T | null, targetId: string): T[] {
+  if (root === null) return [];
+  return findPath(root, targetId) ?? [];
+}
+
+export function countNodes<T extends TreeNode<T>>(root: T | null): number {
+  if (root === null) return 0;
+  let total = 1;
+  for (const child of root.children) total += countNodes(child);
+  return total;
+}
+const MAX_SNIPPET_LINES = 10;
+const MAX_SNIPPET_CHARS = 600;
+const MAX_VALUE_CHARS = 120;
+
+function truncate(value: string, max: number): string {
+  const singleLine = value.replace(/\s+/g, " ").trim();
+  return singleLine.length > max ? `${singleLine.slice(0, max - 1)}…` : singleLine;
+}
+
+function trimSnippet(snippet: string): string {
+  const lines = snippet.replace(/\s+$/, "").split(/\r?\n/);
+  let clipped = lines.slice(0, MAX_SNIPPET_LINES).join("\n");
+  let truncated = lines.length > MAX_SNIPPET_LINES;
+  if (clipped.length > MAX_SNIPPET_CHARS) {
+    clipped = clipped.slice(0, MAX_SNIPPET_CHARS);
+    truncated = true;
+  }
+  return truncated ? `${clipped}\n…` : clipped;
+}
+
+function codeLink(relativePath: string, absolutePath: string, startLine: number, endLine: number) {
+  const range = endLine > startLine ? `${startLine}-${endLine}` : `${startLine}`;
+  return `[${relativePath}:${range}](${absolutePath}:${startLine})`;
+}
+
+function appendFencedSnippet(lines: string[], snippet: string | null | undefined, lang: string) {
+  const trimmed = snippet ? trimSnippet(snippet) : "";
+  if (trimmed.length === 0) return;
+  lines.push("- snippet:", `\`\`\`${lang}`, trimmed, "```");
+}
+
+function viewNodeLabel(node: AndroidViewNode): string {
+  return node.shortId ? `${node.shortClass}#${node.shortId}` : node.shortClass;
+}
+
+function xmlNodeLabel(node: XmlLayoutNode): string {
+  const id = normalizeViewId(node.viewId);
+  return id ? `${node.shortTag}#${id.replace(/^@\+?id\//, "")}` : node.shortTag;
+}
+
+function normalizeViewId(viewId: string): string {
+  const trimmed = viewId.trim();
+  if (trimmed.length === 0) return "";
+  if (trimmed.startsWith("@")) return trimmed;
+  return `@+id/${trimmed}`;
+}
+
+export function formatLiveViewAiLink(input: {
+  node: AndroidViewNode;
+  breadcrumb: ReadonlyArray<AndroidViewNode>;
+  matches: ReadonlyArray<AndroidSourceMatch>;
+  focusedActivity?: string | null;
+}): string {
+  const { node, breadcrumb, matches, focusedActivity } = input;
+  const top = matches[0] ?? null;
+  const header = focusedActivity
+    ? `Android live view element (${focusedActivity})`
+    : "Android live view element";
+  const lines: string[] = [header];
+
+  if (top) {
+    lines.push(
+      `- source: ${codeLink(top.relativePath, top.absolutePath, top.startLine, top.endLine)} (${top.kind}, ${top.confidence} confidence)`,
+    );
+  } else {
+    lines.push("- source: not resolved");
+  }
+  if (node.shortId) lines.push(`- id: @+id/${node.shortId}`);
+  lines.push(`- widget: ${node.className || node.shortClass}`);
+  if (node.text) lines.push(`- text: "${truncate(node.text, MAX_VALUE_CHARS)}"`);
+  if (node.contentDesc)
+    lines.push(`- content-desc: "${truncate(node.contentDesc, MAX_VALUE_CHARS)}"`);
+  if (node.hint) lines.push(`- hint: "${truncate(node.hint, MAX_VALUE_CHARS)}"`);
+  const { bounds } = node;
+  lines.push(
+    `- bounds: [${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}] (${bounds.width}×${bounds.height}px)`,
+  );
+  if (breadcrumb.length > 0) {
+    lines.push(`- hierarchy: ${breadcrumb.map(viewNodeLabel).join(" > ")}`);
+  }
+  appendFencedSnippet(lines, top?.snippet, "xml");
+  return lines.join("\n");
+}
+
+const KEY_XML_ATTRIBUTES: ReadonlyArray<string> = [
+  "android:text",
+  "android:hint",
+  "android:contentDescription",
+  "android:layout_width",
+  "android:layout_height",
+  "android:orientation",
+  "android:visibility",
+  "android:padding",
+  "android:layout_margin",
+  "android:background",
+  "android:src",
+  "android:textSize",
+  "style",
+];
+
+export function formatXmlNodeAiLink(input: {
+  relativePath: string;
+  absolutePath: string;
+  node: XmlLayoutNode;
+  breadcrumb: ReadonlyArray<XmlLayoutNode>;
+}): string {
+  const { relativePath, absolutePath, node, breadcrumb } = input;
+  const lines: string[] = [
+    "Android XML layout element",
+    `- source: ${codeLink(relativePath, absolutePath, node.startLine, node.endLine)}`,
+  ];
+  const viewId = normalizeViewId(node.viewId);
+  if (viewId) lines.push(`- id: ${viewId}`);
+  lines.push(`- tag: <${node.tag || node.shortTag}>`);
+  if (breadcrumb.length > 0) {
+    lines.push(`- hierarchy: ${breadcrumb.map(xmlNodeLabel).join(" > ")}`);
+  }
+  const attributeParts: string[] = [];
+  for (const name of KEY_XML_ATTRIBUTES) {
+    const value = node.attributes[name];
+    if (value !== undefined && value !== "") {
+      attributeParts.push(`${name}="${truncate(value, 60)}"`);
+    }
+  }
+  if (attributeParts.length > 0) lines.push(`- attributes: ${attributeParts.join(" ")}`);
+  appendFencedSnippet(lines, node.rawSnippet, "xml");
+  return lines.join("\n");
+}
+
+export function formatComposeEntryAiLink(input: {
+  relativePath: string;
+  absolutePath: string;
+  entry: ComposeEntry;
+}): string {
+  const { relativePath, absolutePath, entry } = input;
+  const lines: string[] = [
+    entry.isPreview ? "Jetpack Compose preview" : "Jetpack Compose composable",
+    `- source: ${codeLink(relativePath, absolutePath, entry.startLine, entry.endLine)}`,
+  ];
+  if (entry.isPreview) {
+    const label = entry.previewName ? ` "${entry.previewName}"` : "";
+    const size =
+      entry.widthDp !== null && entry.heightDp !== null
+        ? ` ${entry.widthDp}×${entry.heightDp}dp`
+        : "";
+    lines.push(`- annotation: @Preview${label}${size}`);
+  } else {
+    lines.push("- annotation: @Composable");
+  }
+  lines.push(`- name: ${entry.name}`);
+  if (entry.signature) lines.push(`- signature: \`${truncate(entry.signature, 200)}\``);
+  return lines.join("\n");
+}
+
+/** Appends a block to the draft with blank-line separation, preserving existing text. */
+export function appendTextToComposerPrompt(currentPrompt: string, snippet: string): string {
+  const block = snippet.replace(/^\s+|\s+$/g, "");
+  if (block.length === 0) return currentPrompt;
+  if (currentPrompt.trim().length === 0) return block;
+  if (currentPrompt.endsWith("\n\n")) return `${currentPrompt}${block}`;
+  if (currentPrompt.endsWith("\n")) return `${currentPrompt}\n${block}`;
+  return `${currentPrompt}\n\n${block}`;
+}
+
+export function joinWorkspacePath(cwd: string, relativePath: string): string {
+  const separator = cwd.includes("\\") && !cwd.includes("/") ? "\\" : "/";
+  return `${cwd.replace(/[\\/]+$/, "")}${separator}${relativePath.replace(/^[\\/]+/, "")}`;
+}
+const CROP_PADDING_PX = 16;
+
+function loadImage(src: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => resolve(null);
+    image.src = src;
+  });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
+  return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), "image/png"));
+}
+
+/**
+ * Crops the element (plus padding) out of a full-screen screenshot and draws a
+ * highlight outline around the element itself.
+ */
+export async function cropElementFromDataUrl(
+  imageDataUrl: string,
+  bounds: AndroidViewBounds,
+  screenWidth: number,
+  screenHeight: number,
+  fileName: string,
+): Promise<File | null> {
+  if (typeof document === "undefined" || screenWidth <= 0 || screenHeight <= 0) return null;
+  const image = await loadImage(imageDataUrl);
+  if (image === null) return null;
+
+  const scaleX = image.naturalWidth / screenWidth;
+  const scaleY = image.naturalHeight / screenHeight;
+  const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+  const elementLeft = clamp(bounds.left * scaleX, 0, image.naturalWidth);
+  const elementTop = clamp(bounds.top * scaleY, 0, image.naturalHeight);
+  const elementRight = clamp(bounds.right * scaleX, 0, image.naturalWidth);
+  const elementBottom = clamp(bounds.bottom * scaleY, 0, image.naturalHeight);
+  if (elementRight - elementLeft < 1 || elementBottom - elementTop < 1) return null;
+
+  const cropLeft = clamp(elementLeft - CROP_PADDING_PX, 0, image.naturalWidth);
+  const cropTop = clamp(elementTop - CROP_PADDING_PX, 0, image.naturalHeight);
+  const cropRight = clamp(elementRight + CROP_PADDING_PX, 0, image.naturalWidth);
+  const cropBottom = clamp(elementBottom + CROP_PADDING_PX, 0, image.naturalHeight);
+  const cropWidth = Math.max(1, Math.round(cropRight - cropLeft));
+  const cropHeight = Math.max(1, Math.round(cropBottom - cropTop));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = cropWidth;
+  canvas.height = cropHeight;
+  const context = canvas.getContext("2d");
+  if (context === null) return null;
+
+  context.drawImage(image, cropLeft, cropTop, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight);
+  context.lineWidth = 2;
+  context.strokeStyle = "rgba(59, 130, 246, 0.95)";
+  context.fillStyle = "rgba(59, 130, 246, 0.12)";
+  const outlineX = elementLeft - cropLeft;
+  const outlineY = elementTop - cropTop;
+  const outlineWidth = elementRight - elementLeft;
+  const outlineHeight = elementBottom - elementTop;
+  context.fillRect(outlineX, outlineY, outlineWidth, outlineHeight);
+  context.strokeRect(outlineX + 1, outlineY + 1, outlineWidth - 2, outlineHeight - 2);
+
+  const blob = await canvasToBlob(canvas);
+  if (blob === null) return null;
+  const safeName = fileName.endsWith(".png") ? fileName : `${fileName}.png`;
+  return new File([blob], safeName, { type: "image/png" });
+}

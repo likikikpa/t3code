@@ -182,6 +182,7 @@ export interface RightPanelTabsProps {
   onAddPullRequest: () => void;
   onAddPullRequests: () => void;
   onAddDevice: () => void;
+  onAddAndroidLayout?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
   browserAvailable: boolean;
@@ -191,6 +192,7 @@ export interface RightPanelTabsProps {
   pullRequestAvailable: boolean;
   pullRequestsAvailable: boolean;
   deviceAvailable: boolean;
+  androidLayoutAvailable?: boolean;
   sideChatAvailable?: boolean;
   /** Overrides the default reason while side chats are available but cannot start. */
   sideChatDisabledReason?: string | null;
@@ -220,6 +222,7 @@ const SURFACE_DISABLED_REASONS = {
   pullRequest: msg("This thread's branch has no pull request yet."),
   pullRequests: msg("This thread has no linked items."),
   device: msg("Devices are only available from a thread."),
+  androidLayout: msg("Android Layout Studio is only available from a thread."),
   sideChat: msg("Side chats start after the first message."),
 } as const;
 
@@ -246,6 +249,7 @@ const SURFACE_UNAVAILABLE_HINTS = {
   pullRequest: msg("No pull request on this branch yet."),
   pullRequests: msg("No linked items available."),
   device: msg("Available from a thread."),
+  androidLayout: msg("Available from a thread."),
   sideChat: msg("Available after the first message."),
 } as const;
 
@@ -370,6 +374,7 @@ function RightPanelEmptyState(props: {
   onAddPullRequest: () => void;
   onAddPullRequests: () => void;
   onAddDevice: () => void;
+  onAddAndroidLayout?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
   browserAvailable: boolean;
@@ -379,6 +384,7 @@ function RightPanelEmptyState(props: {
   pullRequestAvailable: boolean;
   pullRequestsAvailable: boolean;
   deviceAvailable: boolean;
+  androidLayoutAvailable?: boolean;
   sideChatAvailable: boolean;
   sideChatDisabledReason: string | null;
 }) {
@@ -446,6 +452,21 @@ function RightPanelEmptyState(props: {
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.device),
       onClick: props.onAddDevice,
     },
+    ...(props.onAddAndroidLayout
+      ? [
+          {
+            label: msg("Android Layout"),
+            description: msg(
+              "Inspect live Android screens and XML/Compose layouts; right-click elements to link to AI.",
+            ),
+            icon: AndroidIcon,
+            shortcut: "A",
+            available: props.androidLayoutAvailable === true,
+            disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.androidLayout),
+            onClick: props.onAddAndroidLayout,
+          },
+        ]
+      : []),
     ...(props.onAddSideChat
       ? [
           {
@@ -656,6 +677,8 @@ function surfaceTitle(
       return /^\d+$/.test(surface.key) ? `#${surface.key}` : surface.key;
     case "device":
       return surface.title ?? surface.target?.name ?? resolve(msg("Device"));
+    case "android-layout":
+      return resolve(msg("Android Layout"));
     case "thread":
       // Until the thread's own title loads.
       return resolve(msg("Thread"));
@@ -767,6 +790,8 @@ function SurfaceIcon({
       ) : (
         <Smartphone className="size-3 shrink-0" />
       );
+    case "android-layout":
+      return <AndroidIcon className="size-3 shrink-0" />;
   }
 }
 
@@ -1363,6 +1388,18 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       disabledReason: messages(SURFACE_DISABLED_REASONS.device),
       onClick: props.onAddDevice,
     },
+    ...(props.onAddAndroidLayout
+      ? [
+          {
+            label: msg("Android Layout"),
+            icon: AndroidIcon,
+            shortcut: "A",
+            available: props.androidLayoutAvailable === true,
+            disabledReason: messages(SURFACE_DISABLED_REASONS.androidLayout),
+            onClick: props.onAddAndroidLayout,
+          },
+        ]
+      : []),
     ...(props.onAddSideChat
       ? [
           {
@@ -1892,6 +1929,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             onAddPullRequest={props.onAddPullRequest}
             onAddPullRequests={props.onAddPullRequests}
             onAddDevice={props.onAddDevice}
+            onAddAndroidLayout={props.onAddAndroidLayout}
             onAddSideChat={props.onAddSideChat}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}
@@ -1900,6 +1938,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             pullRequestAvailable={props.pullRequestAvailable}
             pullRequestsAvailable={props.pullRequestsAvailable}
             deviceAvailable={props.deviceAvailable}
+            androidLayoutAvailable={props.androidLayoutAvailable === true}
             sideChatAvailable={props.sideChatAvailable === true}
             sideChatDisabledReason={props.sideChatDisabledReason ?? null}
           />
