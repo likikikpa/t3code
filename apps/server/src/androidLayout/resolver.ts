@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
+import type * as NodeFS from "node:fs";
 
 import {
   androidShortId,
@@ -20,20 +21,33 @@ import {
   type AndroidSourceMatch,
   type AndroidWorkspaceLayouts,
   type AndroidXmlResources,
+  type ComposeEntry,
   type XmlLayoutDocument,
   type XmlLayoutNode,
 } from "./types.ts";
 
 const ignoredDirectories = new Set([
-  ".git",
   "node_modules",
   "build",
-  ".gradle",
-  ".idea",
   "dist",
-  ".cxx",
   "out",
+  "target",
+  "vendor",
+  "venv",
+  "__pycache__",
+  "Sdk",
+  "platforms",
+  "system-images",
+  "ndk",
+  "emulator",
+  "build-tools",
+  "cmdline-tools",
+  "platform-tools",
+  "sources",
+  "skins",
 ]);
+const gradleBuild = /^build\.gradle(?:\.kts)?$/;
+const projectMarker = /^(?:(?:settings|build)\.gradle(?:\.kts)?|AndroidManifest\.xml)$/;
 const layoutPath = /(?:^|\/)res\/layout(?:-[^/]+)?\/[^/]+\.xml$/;
 const valuesPath = /(?:^|\/)res\/values(?:-[^/]+)?\/(?:strings|colors|dimens)[^/]*\.xml$/;
 const stringsPath = /(?:^|\/)res\/values(?:-[^/]+)?\/strings[^/]*\.xml$/;
@@ -74,26 +88,236 @@ export function isAndroidLayoutPath(relativePath: string): boolean {
   return layoutPath.test(relativePath.split(NodePath.sep).join("/"));
 }
 
-async function listWorkspaceFiles(cwd: string): Promise<string[]> {
+function isIgnoredDirectory(name: string) {
+  return name.startsWith(".") || ignoredDirectories.has(name);
+}
+
+const readDirectory = (path: string): Promise<NodeFS.Dirent[]> =>
+  NodeFSP.readdir(path, { withFileTypes: true });
+
+function isMissing(error: unknown) {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error.code === "ENOENT" || error.code === "ENOTDIR")
+  );
+}
+
+async function isDirectory(path: string) {
+  try {
+    return (await NodeFSP.lstat(path)).isDirectory();
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
+  }
+}
+
+function hasProjectMarker(entries: readonly NodeFS.Dirent[]) {
+  return entries.some((entry) => entry.isFile() && projectMarker.test(entry.name));
+}
+
+function projectDirectories(entries: readonly NodeFS.Dirent[]) {
+  return entries
+    .filter((entry) => entry.isDirectory() && !isIgnoredDirectory(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+async function projectMatchesPackage(root: string, packageName: string) {
+  const modules = [root, NodePath.join(root, "app")];
+  const markers = [
+    "build.gradle",
+    "build.gradle.kts",
+    "AndroidManifest.xml",
+    "src/main/AndroidManifest.xml",
+  ];
+  const matches = await Promise.all(
+    modules.flatMap((module) =>
+      markers.map(async (name) => {
+        const path = NodePath.join(module, name);
+        try {
+          const stat = await NodeFSP.lstat(path);
+          return stat.isFile() && declaredPackages(await readSource(path, stat)).has(packageName);
+        } catch (error) {
+          if (isMissing(error)) return false;
+          throw error;
+        }
+      }),
+    ),
+  );
+  if (matches.some(Boolean)) return true;
+  const packagePath = packageName.replaceAll(".", "/");
+  const sourcePaths = modules.flatMap((module) =>
+    ["java", "kotlin"].map((language) => NodePath.join(module, "src/main", language, packagePath)),
+  );
+  return (await Promise.all(sourcePaths.map(isDirectory))).some(Boolean);
+}
+
+async function projectRoots(
+  root: string,
+  entriesAt: (directory: string) => Promise<NodeFS.Dirent[]>,
+  packageName?: string,
+) {
+  const entries = await entriesAt("");
+  if (hasProjectMarker(entries)) return [""];
+  const children = projectDirectories(entries);
+  const app = children.includes("app") ? await entriesAt("app") : [];
+  if (
+    hasProjectMarker(app) ||
+    (entries.some((entry) => entry.isDirectory() && entry.name === "res") &&
+      (await isDirectory(NodePath.join(root, "res/layout")))) ||
+    (app.some((entry) => entry.isDirectory() && entry.name === "res") &&
+      (await isDirectory(NodePath.join(root, "app/res/layout"))))
+  ) {
+    return [""];
+  }
+
+  const projects = (
+    await Promise.all(
+      children.map(async (child) => {
+        const entries = await entriesAt(child);
+        if (hasProjectMarker(entries)) return [child];
+        const nested = await Promise.all(
+          projectDirectories(entries).map(async (name) => {
+            const directory = `${child}/${name}`;
+            return hasProjectMarker(await entriesAt(directory)) ? [directory] : [];
+          }),
+        );
+        return nested.flat();
+      }),
+    )
+  ).flat();
+
+  if (packageName && /^[\w]+(?:\.[\w]+)*$/.test(packageName)) {
+    const matches = await Promise.all(
+      projects.map((project) => projectMatchesPackage(NodePath.join(root, project), packageName)),
+    );
+    const matchedProject = projects.find((_, index) => matches[index]);
+    if (matchedProject) return [matchedProject];
+  }
+  return projects.length ? projects : [""];
+}
+
+async function listWorkspaceFiles(cwd: string, packageName?: string): Promise<string[]> {
   const root = resolveSafeWorkspacePath(cwd, ".");
+  const discoveredDirectories = new Map<string, Promise<NodeFS.Dirent[]>>();
+  const entriesAt = (directory: string) => {
+    const existing = discoveredDirectories.get(directory);
+    if (existing) return existing;
+    const entries = readDirectory(NodePath.join(root, directory));
+    discoveredDirectories.set(directory, entries);
+    return entries;
+  };
   const files: string[] = [];
-  const directories = [""];
+  const directories = await projectRoots(root, entriesAt, packageName);
   while (directories.length > 0) {
-    const directory = directories.pop() ?? "";
-    const entries = await NodeFSP.readdir(NodePath.join(root, directory), { withFileTypes: true });
-    for (const entry of entries) {
-      const relative = directory ? `${directory}/${entry.name}` : entry.name;
-      if (entry.isDirectory() && !ignoredDirectories.has(entry.name)) directories.push(relative);
-      if (entry.isFile()) files.push(relative);
-    }
+    const batch = directories.splice(-32);
+    await Promise.all(
+      batch.map(async (directory) => {
+        const entries =
+          discoveredDirectories.get(directory) ?? readDirectory(NodePath.join(root, directory));
+        for (const entry of await entries) {
+          const relative = directory ? `${directory}/${entry.name}` : entry.name;
+          if (entry.isDirectory() && !isIgnoredDirectory(entry.name)) directories.push(relative);
+          if (
+            entry.isFile() &&
+            (jvmPath.test(entry.name) ||
+              projectMarker.test(entry.name) ||
+              layoutPath.test(relative) ||
+              valuesPath.test(relative))
+          ) {
+            files.push(relative);
+          }
+        }
+      }),
+    );
   }
   return files.sort();
 }
 
-async function readSource(cwd: string, relativePath: string) {
-  const absolutePath = resolveSafeWorkspacePath(cwd, relativePath);
+type SourceFile = {
+  relativePath: string;
+  absolutePath: string;
+  content: string;
+  lines: string[];
+};
+
+interface CachedSource {
+  file: Omit<SourceFile, "relativePath" | "lines">;
+  lines?: string[];
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  xml?: ReturnType<typeof xmlSource>;
+  resourceValues?: ResourceValue[];
+  jvm?: ReturnType<typeof kotlinSource>;
+  composables?: ComposeEntry[];
+  packages?: Set<string>;
+  searchableContent?: string;
+  hasDynamicText?: boolean;
+}
+
+const sourceCache = new Map<string, CachedSource>();
+const sourceCacheLimit = 2000;
+
+async function readSource(absolutePath: string, knownStat?: NodeFS.Stats): Promise<CachedSource> {
+  const { mtimeMs, ctimeMs, size } = knownStat ?? (await NodeFSP.stat(absolutePath));
+  const cached = sourceCache.get(absolutePath);
+  sourceCache.delete(absolutePath);
+  if (cached?.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs && cached.size === size) {
+    sourceCache.set(absolutePath, cached);
+    return cached;
+  }
   const content = await NodeFSP.readFile(absolutePath, "utf8");
-  return { relativePath, absolutePath, content, lines: content.split(/\r\n|\r|\n/) };
+  const entry: CachedSource = {
+    file: { absolutePath, content },
+    mtimeMs,
+    ctimeMs,
+    size,
+  };
+  if (sourceCache.size >= sourceCacheLimit) {
+    const oldest = sourceCache.keys().next().value;
+    if (oldest !== undefined) sourceCache.delete(oldest);
+  }
+  sourceCache.set(absolutePath, entry);
+  return entry;
+}
+
+async function readWorkspaceSource(cwd: string, relativePath: string) {
+  const source = await readSource(NodePath.resolve(cwd, relativePath));
+  return {
+    source,
+    file: {
+      ...source.file,
+      relativePath,
+      get lines() {
+        return (source.lines ??= source.file.content.split(/\r\n|\r|\n/));
+      },
+    },
+  };
+}
+
+function declaredPackages(source: CachedSource) {
+  const { absolutePath, content } = source.file;
+  return (source.packages ??= new Set(
+    Array.from(
+      absolutePath.endsWith(".xml")
+        ? content
+            .replace(/<!--[\s\S]*?-->/g, "")
+            .matchAll(/<manifest\b[^>]*?\bpackage\s*=\s*["']([^"']+)["']/g)
+        : kotlinCodeWithoutComments(content).matchAll(
+            /\b(?:applicationId|namespace)\s*(?:[=(]\s*)?["']([^"']+)["']/g,
+          ),
+      (match) => match[1] ?? "",
+    ),
+  ));
+}
+
+function composeEntries(source: CachedSource) {
+  return (source.composables ??= /@[^\r\n]*\b(?:Composable|Preview)\b/.test(source.file.content)
+    ? extractComposeEntries(source.file.content, source.file.absolutePath)
+    : []);
 }
 
 export async function scanAndroidWorkspace(cwd: string): Promise<AndroidWorkspaceLayouts> {
@@ -109,29 +333,27 @@ export async function scanAndroidWorkspace(cwd: string): Promise<AndroidWorkspac
   for (const relativePath of files) {
     const name = NodePath.posix.basename(relativePath);
     if (isAndroidLayoutPath(relativePath)) {
-      const { lines } = await readSource(cwd, relativePath);
+      const { file } = await readWorkspaceSource(cwd, relativePath);
       result.xmlLayouts.push({
         relativePath,
         name,
         folder: NodePath.posix.basename(NodePath.posix.dirname(relativePath)),
-        lineCount: lines.length,
+        lineCount: file.lines.length,
       });
     } else if (relativePath.endsWith(".kt")) {
-      const { content } = await readSource(cwd, relativePath);
-      if (!/@[^\r\n]*\b(?:Composable|Preview)\b/.test(content)) continue;
-      const entries = extractComposeEntries(content, relativePath);
+      const { source } = await readWorkspaceSource(cwd, relativePath);
+      const entries = composeEntries(source);
       if (entries.length) result.composeFiles.push({ relativePath, name, entries });
-    } else if (!result.isAndroidProject && /^build\.gradle(?:\.kts)?$/.test(name)) {
-      const { content } = await readSource(cwd, relativePath);
+    } else if (!result.isAndroidProject && gradleBuild.test(name)) {
+      const { file } = await readWorkspaceSource(cwd, relativePath);
       result.isAndroidProject =
-        /\bcom\.android\.(?:application|library|test|dynamic-feature)\b/.test(content);
+        /\bcom\.android\.(?:application|library|test|dynamic-feature)\b/.test(file.content);
     }
   }
   result.isAndroidProject ||= result.composeFiles.length > 0;
   return result;
 }
 
-type SourceFile = Awaited<ReturnType<typeof readSource>>;
 type MatchKind = AndroidSourceMatch["kind"];
 type Confidence = AndroidSourceMatch["confidence"];
 
@@ -150,20 +372,23 @@ function* layoutNodes(root: XmlLayoutNode | null) {
 
 interface ResourceFile {
   file: SourceFile;
-  values: AndroidResourceValue[];
+  values: ResourceValue[];
   isDefault: boolean;
 }
 
+type ResourceValue = AndroidResourceValue & { pattern: TextPattern };
+
+async function readResourceFile(cwd: string, path: string): Promise<ResourceFile> {
+  const { source, file } = await readWorkspaceSource(cwd, path);
+  source.resourceValues ??= parseAndroidResourceValues(file.content).map((value) => ({
+    ...value,
+    pattern: formatPattern(value.value),
+  }));
+  return { file, values: source.resourceValues, isDefault: defaultValuesPath.test(path) };
+}
+
 async function readResourceFiles(cwd: string, files: readonly string[]) {
-  const resources: ResourceFile[] = [];
-  for (const path of files) {
-    const file = await readSource(cwd, path);
-    resources.push({
-      file,
-      values: parseAndroidResourceValues(file.content),
-      isDefault: defaultValuesPath.test(path),
-    });
-  }
+  const resources = await Promise.all(files.map((path) => readResourceFile(cwd, path)));
   return resources.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
 }
 
@@ -182,9 +407,26 @@ function layoutName(binding: string) {
     .toLowerCase();
 }
 
-type TextPattern = { value: string; segments?: string[] };
+type TextPattern = {
+  value: string;
+  lower: string;
+  segments?: string[];
+  lowerSegments?: string[];
+};
+
+function textPattern(value: string, segments?: string[]): TextPattern {
+  return segments && segments.join("").replace(/\s/g, "").length >= 3
+    ? {
+        value,
+        lower: value.toLowerCase(),
+        segments,
+        lowerSegments: segments.map((part) => part.toLowerCase()),
+      }
+    : { value, lower: value.toLowerCase() };
+}
 
 function formatPattern(value: string): TextPattern {
+  if (!value.includes("%")) return textPattern(value);
   const segments: string[] = [];
   let start = 0;
   for (const token of value.matchAll(
@@ -194,14 +436,15 @@ function formatPattern(value: string): TextPattern {
     segments.push(value.slice(start, token.index).replaceAll("%%", "%").replaceAll("%n", "\n"));
     start = token.index + token[0].length;
   }
-  if (start === 0) return { value: value.replaceAll("%%", "%").replaceAll("%n", "\n") };
+  if (start === 0) return textPattern(value.replaceAll("%%", "%").replaceAll("%n", "\n"));
   segments.push(value.slice(start).replaceAll("%%", "%").replaceAll("%n", "\n"));
-  return { value, segments };
+  return textPattern(value, segments);
 }
 
-function kotlinTextPattern(literal: string): TextPattern | null {
+function kotlinTextPattern(literal: string): { value: string; segments?: string[] } | null {
   const value = decodeKotlinString(literal);
   if (value === null) return null;
+  if (!literal.includes("$")) return { value };
   const raw = literal.startsWith('"""') ? literal.slice(3, -3) : literal.slice(1, -1);
   const tokens = literal.startsWith('"""')
     ? /\$(?:\{[^{}]+\}|[\p{L}_][\p{L}\p{N}_]*)/gu
@@ -234,31 +477,14 @@ function matchesSegments(label: string, segments: readonly string[]) {
   return offset <= end;
 }
 
-function textPenalty(pattern: TextPattern, label: string) {
-  const { value, segments } = pattern;
-  if (value === label) return 0;
-  const lower = label.toLowerCase();
-  if (value.toLowerCase() === lower) return 5;
-  if (segments && segments.join("").replace(/\s/g, "").length >= 3) {
-    if (matchesSegments(label, segments)) return 8;
-    if (
-      matchesSegments(
-        lower,
-        segments.map((segment) => segment.toLowerCase()),
-      )
-    )
-      return 13;
-  }
-  return Infinity;
-}
-
 function resourceKey(value: string) {
+  if (!value.startsWith("@")) return undefined;
   const token = stringReference.exec(value);
   return token ? `${token[1]}/${token[2]}` : undefined;
 }
 
 function indexResourceVariants(resources: readonly ResourceFile[]) {
-  const variants = new Map<string, AndroidResourceValue[]>();
+  const variants = new Map<string, ResourceValue[]>();
   for (const { values } of resources) {
     for (const value of values) {
       const key = `${value.type}/${value.name}`;
@@ -274,20 +500,35 @@ function labelMatcher(
   labels: readonly string[],
   variants: ReturnType<typeof indexResourceVariants>,
 ) {
-  const matches = (pattern: TextPattern) =>
-    labels.reduce((best, label) => Math.min(best, textPenalty(pattern, label)), Infinity);
+  const labelSet = new Set(labels);
+  const lowerLabels = labels.map((value) => value.toLowerCase());
+  const lowerSet = new Set(lowerLabels);
+  const matches = ({ value, lower, segments, lowerSegments }: TextPattern) => {
+    if (labelSet.has(value)) return 0;
+    if (lowerSet.has(lower)) return 5;
+    if (segments && labels.some((label) => matchesSegments(label, segments))) return 8;
+    if (lowerSegments && lowerLabels.some((label) => matchesSegments(label, lowerSegments)))
+      return 13;
+    return Infinity;
+  };
   const keys = new Map<string, number>();
   const definitions = new Map<AndroidResourceValue, number>();
+  const matchText = (text: TextPattern | string) =>
+    typeof text === "string" ? (keys.get(text) ?? Infinity) : matches(text);
+  if (labels.length === 0) return { matches, keys, definitions, matchText };
   for (const [key, values] of variants) {
-    const explicit = labels.includes("@" + key);
+    const explicit = labelSet.has("@" + key);
     let best = Infinity;
     for (const value of values) {
       const alias = resourceKey(value.value);
-      const targets = alias ? (variants.get(alias) ?? []) : [value];
-      const penalty = targets.reduce(
-        (best, target) => Math.min(best, matches(formatPattern(target.value))),
-        explicit ? 0 : Infinity,
-      );
+      const penalty = explicit
+        ? 0
+        : alias
+          ? (variants.get(alias) ?? []).reduce(
+              (best, target) => Math.min(best, matches(target.pattern)),
+              Infinity,
+            )
+          : matches(value.pattern);
       if (penalty < Infinity) definitions.set(value, penalty);
       best = Math.min(best, penalty);
     }
@@ -297,24 +538,34 @@ function labelMatcher(
     const key = resourceKey(label);
     if (key) keys.set(key, 0);
   }
-  return { matches, keys, definitions };
+  return { matches, keys, definitions, matchText };
 }
 
 function distinctLabels(values: readonly (string | undefined)[]) {
   return [...new Set(values.flatMap((value) => (value?.trim() ? [value.trim()] : [])))];
 }
 
-function kotlinSource(file: SourceFile, inspectComposables: boolean) {
-  const code = kotlinCodeWithoutComments(file.content);
+function jvmTextPattern(literal: string, isKotlin: boolean) {
+  if (!literal.startsWith('"')) return undefined;
+  const kotlin = isKotlin ? kotlinTextPattern(literal) : undefined;
+  const value = isKotlin ? kotlin?.value : decodeKotlinString(literal);
+  if (value == null) return undefined;
+  return {
+    pattern: kotlin?.segments ? textPattern(value, kotlin.segments) : formatPattern(value),
+    symbol: value,
+  };
+}
+
+function kotlinSource(content: string, isKotlin: boolean) {
+  const code = kotlinCodeWithoutComments(content);
   const literals = new Map(
     Array.from(code.matchAll(kotlinLiteral), ({ 0: literal, index }) => [index, literal]),
   );
   const identifiers = code.replace(kotlinLiteral, (literal) => literal.replace(/[^\r\n]/g, " "));
-  const isKotlin = file.relativePath.endsWith(".kt");
   const isCompose = isKotlin && /@(?:[\w.]+\.)?Composable\b/.test(identifiers);
   const values = new Map<string, string>();
   const tags: Array<{ index: number; tag: string }> = [];
-  if (isKotlin) {
+  if (isKotlin && identifiers.includes("testTag")) {
     const initializer = /\bval\s+(\w+)(?:\s*:\s*(?:kotlin\.)?String)?\s*=/g;
     for (const match of identifiers.matchAll(initializer)) {
       const offset = match.index + match[0].length;
@@ -340,19 +591,86 @@ function kotlinSource(file: SourceFile, inspectComposables: boolean) {
       if (tag) tags.push({ index: match.index, tag });
     }
   }
+  const strings = Array.from(literals).flatMap(([index, literal]) => {
+    const text = jvmTextPattern(literal, isKotlin);
+    return text ? [{ index, length: literal.length, ...text }] : [];
+  });
+  const references = Array.from(
+    identifiers.matchAll(
+      /\b(?:R\s*\.\s*(id|string|plurals|array)\s*\.\s*([\w$]+)|binding\s*\.\s*([\w$]+))/g,
+    ),
+    (match) => {
+      const [value, type, name, binding] = match;
+      return {
+        type,
+        name,
+        binding,
+        resource: type && type !== "id" && name ? `${type}/${name}` : undefined,
+        index: match.index,
+        length: value.length,
+      };
+    },
+  );
+  let lookup: ReturnType<typeof sourceLineLookup> | undefined;
   return {
-    file,
     identifiers,
-    literals,
     tags,
     isCompose,
     isKotlin,
-    composables:
-      isCompose && inspectComposables ? extractComposeEntries(file.content, file.relativePath) : [],
+    strings,
+    lineAt: (index: number) => (lookup ??= sourceLineLookup(content))(index),
+    references,
+    keys: new Set(references.flatMap(({ resource }) => (resource ? [resource] : []))),
+    patterns: strings.map(({ pattern }) => pattern),
   };
 }
 
-type JvmSource = ReturnType<typeof kotlinSource>;
+type JvmSource = ReturnType<typeof kotlinSource> & {
+  file: SourceFile;
+  composables: () => ComposeEntry[];
+};
+
+function jvmSource({ source, file }: Awaited<ReturnType<typeof readWorkspaceSource>>): JvmSource {
+  const jvm = (source.jvm ??= kotlinSource(file.content, file.relativePath.endsWith(".kt")));
+  return { ...jvm, file, composables: () => (jvm.isCompose ? composeEntries(source) : []) };
+}
+
+function xmlSource(content: string) {
+  const nodes = Array.from(layoutNodes(parseWorkspaceXmlLayout(content)));
+  const patterns: TextPattern[] = [];
+  const keys = new Set<string>();
+  const texts = nodes.flatMap((node) =>
+    distinctLabels([
+      node.text,
+      node.attributes["android:contentDescription"],
+      node.attributes["android:hint"],
+    ]).map((value) => {
+      const key = resourceKey(value);
+      if (key) {
+        keys.add(key);
+        return { node, value, text: key };
+      }
+      const pattern = formatPattern(value);
+      patterns.push(pattern);
+      return { node, value, text: pattern };
+    }),
+  );
+  return {
+    nodes,
+    includes: nodes.filter(
+      (node) => node.tag === "include" && node.attributes.layout?.startsWith("@layout/"),
+    ),
+    patterns,
+    keys,
+    texts,
+  };
+}
+
+async function readXmlSource(cwd: string, path: string) {
+  const { source, file } = await readWorkspaceSource(cwd, path);
+  const xml = (source.xml ??= xmlSource(file.content));
+  return { ...xml, file, name: NodePath.posix.basename(path, ".xml") };
+}
 
 function activitySources(sources: readonly JvmSource[], activityName: string, packageName: string) {
   const separator = activityName.lastIndexOf("/");
@@ -402,7 +720,7 @@ function activeScreen(sources: readonly JvmSource[], activity: ReturnType<typeof
   const byComposable = new Map<string, JvmSource[]>();
   for (const source of sources) {
     if (isTestSource(source.file.relativePath)) continue;
-    for (const entry of source.composables) {
+    for (const entry of source.composables()) {
       const owners = byComposable.get(entry.name);
       if (owners) owners.push(source);
       else byComposable.set(entry.name, [source]);
@@ -439,17 +757,24 @@ export async function resolveViewToSource(input: {
   activityName?: string;
   ancestorIds?: readonly string[];
   siblingTexts?: readonly string[];
+  descendantTexts?: readonly string[];
+  nearbyTexts?: readonly string[];
+  inCompose?: boolean;
 }): Promise<AndroidSourceMatch[]> {
   const shortId = androidShortId(input.resourceId ?? "");
   const shortClass = shortClassName(input.className ?? "");
   const customClass =
     input.className && !frameworkClass.test(input.className) ? input.className : "";
   const labels = distinctLabels([input.text, input.contentDesc, input.hint]);
+  const descendants = distinctLabels(input.descendantTexts ?? []);
+  const nearby = distinctLabels(input.nearbyTexts ?? []);
   const siblings = distinctLabels(input.siblingTexts ?? []);
   const ancestorIds = new Set((input.ancestorIds ?? []).map(androidShortId).filter(Boolean));
   if (
     !shortId &&
     !labels.length &&
+    !descendants.length &&
+    !nearby.length &&
     !siblings.length &&
     !ancestorIds.size &&
     !customClass &&
@@ -458,44 +783,51 @@ export async function resolveViewToSource(input: {
     return [];
   }
 
-  const files = await listWorkspaceFiles(input.cwd);
-  const resources =
-    labels.length || siblings.length
-      ? await readResourceFiles(
+  const files = await listWorkspaceFiles(input.cwd, input.packageName);
+  const [resources, xmlFiles, jvmSources] = await Promise.all([
+    labels.length || descendants.length || nearby.length || siblings.length
+      ? readResourceFiles(
           input.cwd,
           files.filter((path) => stringsPath.test(path)),
         )
-      : [];
+      : [],
+    Promise.all(
+      files.filter((path) => layoutPath.test(path)).map((path) => readXmlSource(input.cwd, path)),
+    ),
+    Promise.all(
+      files
+        .filter((path) => jvmPath.test(path))
+        .map((path) => readWorkspaceSource(input.cwd, path)),
+    ),
+  ]);
   const variants = indexResourceVariants(resources);
   const label = labelMatcher(labels, variants);
-  const xmlFiles: Array<{
-    file: SourceFile;
-    name: string;
-    nodes: XmlLayoutNode[];
-    includes: XmlLayoutNode[];
-  }> = [];
-  const jvmFiles: JvmSource[] = [];
-  for (const path of files) {
-    if (isAndroidLayoutPath(path)) {
-      const file = await readSource(input.cwd, path);
-      const nodes = Array.from(layoutNodes(parseWorkspaceXmlLayout(file.content)));
-      xmlFiles.push({
-        file,
-        name: NodePath.posix.basename(path, ".xml"),
-        nodes,
-        includes: nodes.filter(
-          (node) => node.tag === "include" && node.attributes.layout?.startsWith("@layout/"),
-        ),
-      });
-    } else if (jvmPath.test(path)) {
-      jvmFiles.push(
-        kotlinSource(
-          await readSource(input.cwd, path),
-          Boolean(input.activityName) || siblings.length >= 2,
-        ),
-      );
-    }
+  const descendantMatchers = descendants.map((value) => labelMatcher([value], variants));
+  const nearbyMatcher = labelMatcher(nearby, variants);
+  let candidates = jvmSources;
+  if (!shortId && !customClass && !input.activityName && siblings.length === 0) {
+    const referenceNames = new Set(
+      [label, ...descendantMatchers, nearbyMatcher].flatMap(({ keys }) =>
+        Array.from(keys.keys(), (key) => key.slice(key.indexOf("/") + 1)),
+      ),
+    );
+    const words = [...labels, ...descendants, ...nearby].map((value) => value.toLowerCase());
+    candidates = words.length
+      ? jvmSources.filter(({ source }) => {
+          if (source.jvm) return true;
+          const { content } = source.file;
+          for (const name of referenceNames) {
+            if (content.includes(name)) return true;
+          }
+          // Escapes, templates, and format specifiers can match without a literal label.
+          source.hasDynamicText ??= /"""|"[^"\r\n]*[\\$%]/.test(content);
+          if (source.hasDynamicText) return true;
+          const searchable = (source.searchableContent ??= content.toLowerCase());
+          return words.some((word) => searchable.includes(word));
+        })
+      : [];
   }
+  const jvmFiles = candidates.map(jvmSource);
 
   const activity = input.activityName
     ? activitySources(jvmFiles, input.activityName, input.packageName ?? "")
@@ -503,15 +835,11 @@ export async function resolveViewToSource(input: {
   const screen = activeScreen(jvmFiles, activity);
   const matches: Array<AndroidSourceMatch & { score: number }> = [];
   const deferred: Array<() => void> = [];
+  const rowMatches: Array<() => void> = [];
   const matchedLayouts = new Set<string>();
   const pathBonuses = new Map<string, number>();
   let weakestUiScore = Infinity;
-  const textValues = (node: XmlLayoutNode) =>
-    distinctLabels([
-      node.text,
-      node.attributes["android:contentDescription"],
-      node.attributes["android:hint"],
-    ]);
+  type Span = { startLine: number; endLine: number };
   const workspaceLayouts = new Map<string, typeof xmlFiles>();
   for (const layout of xmlFiles) {
     const variants = workspaceLayouts.get(layout.name);
@@ -553,21 +881,25 @@ export async function resolveViewToSource(input: {
 
   function add(
     file: SourceFile,
-    { startLine, endLine }: { startLine: number; endLine: number },
+    { startLine, endLine }: Span,
     kind: MatchKind,
     confidence: Confidence,
     base: number,
     symbol: string,
     reason?: string,
   ) {
-    let score = base + (pathBonuses.get(file.relativePath) ?? 0);
-    if (isTestSource(file.relativePath)) {
-      score -= 45;
-      confidence = confidence === "high" ? "medium" : "low";
-    }
-    if (kind !== "strings-xml" && kind !== "activity" && !(kind === "compose-text" && base <= 28)) {
+    let score =
+      base + (reason === "host container" ? 0 : (pathBonuses.get(file.relativePath) ?? 0));
+    const isTest = isTestSource(file.relativePath);
+    if (isTest) score -= 45;
+    if (
+      kind !== "strings-xml" &&
+      kind !== "activity" &&
+      (confidence !== "low" || reason === "screen context" || reason === "host container")
+    ) {
       weakestUiScore = Math.min(weakestUiScore, score);
     }
+    if (isTest) confidence = confidence === "high" ? "medium" : "low";
     matches.push({
       relativePath: file.relativePath,
       absolutePath: file.absolutePath,
@@ -582,18 +914,70 @@ export async function resolveViewToSource(input: {
     });
   }
 
-  for (const { file, name, nodes } of xmlFiles) {
+  function matchLabels<Location>(
+    file: SourceFile,
+    kind: "xml-text" | "compose-text",
+    isUi: boolean,
+    toSpan: (location: Location) => Span,
+    layout?: string,
+  ) {
+    const childMatches: Array<{ location: Location; score: number; symbol: string }> = [];
+    const matchedChildren = new Set<number>();
+    const childBase = kind === "xml-text" ? 68 : isUi ? 66 : 26;
+    const rowBase = kind === "xml-text" ? 62 : 60;
+    const confidence = isUi ? "medium" : "low";
+
+    return {
+      match(
+        location: Location,
+        text: TextPattern | string,
+        symbol: string,
+        directBase: number,
+        directConfidence: Confidence = confidence,
+      ) {
+        if (directBase && labels.length) {
+          const penalty = label.matchText(text);
+          if (penalty < Infinity) {
+            add(file, toSpan(location), kind, directConfidence, directBase - penalty, symbol);
+            if (layout) matchedLayouts.add(layout);
+          }
+        }
+
+        let childScore = -Infinity;
+        let index = 0;
+        for (const matcher of descendantMatchers) {
+          const penalty = matcher.matchText(text);
+          if (penalty < Infinity) {
+            matchedChildren.add(index);
+            childScore = Math.max(childScore, childBase - penalty + (index === 0 ? 4 : 0));
+          }
+          index++;
+        }
+        if (childScore > -Infinity) childMatches.push({ location, score: childScore, symbol });
+
+        if (isUi && nearby.length) {
+          const penalty = nearbyMatcher.matchText(text);
+          if (penalty < Infinity) {
+            rowMatches.push(() => {
+              add(file, toSpan(location), kind, "medium", rowBase - penalty, symbol, "row label");
+              if (layout) matchedLayouts.add(layout);
+            });
+          }
+        }
+      },
+      addChildren() {
+        const bonus = Math.min(28, (matchedChildren.size - 1) * 14);
+        for (const { location, score, symbol } of childMatches) {
+          add(file, toSpan(location), kind, confidence, score + bonus, symbol, "child text");
+          if (layout) matchedLayouts.add(layout);
+        }
+      },
+    };
+  }
+
+  for (const { file, name, nodes, texts, patterns, keys } of xmlFiles) {
     const ancestors = nodes.filter((node) => ancestorIds.has(node.viewId));
     const matchedIds = new Set(ancestors.map((node) => node.viewId));
-    const patterns: TextPattern[] = [];
-    const keys = new Set<string>();
-    for (const node of nodes) {
-      for (const value of textValues(node)) {
-        const key = resourceKey(value);
-        if (key) keys.add(key);
-        else patterns.push(formatPattern(value));
-      }
-    }
     const hits = siblingHits(patterns, keys);
     pathBonuses.set(
       file.relativePath,
@@ -601,27 +985,15 @@ export async function resolveViewToSource(input: {
         Math.min(30, matchedIds.size * 15) +
         Math.min(24, hits.count * 8),
     );
-    const directStart = matches.length;
+    const fileLabels = matchLabels(file, "xml-text", true, (node: XmlLayoutNode) => node, name);
+    for (const { node, value, text } of texts) {
+      fileLabels.match(node, text, value, 70 + (node.shortTag === shortClass ? 10 : 0));
+    }
     for (const node of nodes) {
       if (shortId && node.viewId === shortId) {
         const declaration = node.attributes["android:id"] === `@+id/${shortId}`;
         add(file, node, "xml-id", declaration ? "high" : "medium", declaration ? 100 : 75, shortId);
-      }
-      for (const value of textValues(node)) {
-        const key = resourceKey(value);
-        const penalty = key
-          ? (label.keys.get(key) ?? Infinity)
-          : label.matches(formatPattern(value));
-        if (penalty < Infinity) {
-          add(
-            file,
-            node,
-            "xml-text",
-            "medium",
-            70 + (node.shortTag === shortClass ? 10 : 0) - penalty,
-            value,
-          );
-        }
+        matchedLayouts.add(name);
       }
       if (
         customClass &&
@@ -630,9 +1002,7 @@ export async function resolveViewToSource(input: {
         add(file, node, "activity", "low", 20, customClass);
       }
     }
-    if (matches.slice(directStart).some(({ kind }) => kind === "xml-id" || kind === "xml-text")) {
-      matchedLayouts.add(name);
-    }
+    fileLabels.addChildren();
 
     const closest = Array.from(ancestorIds, (id) =>
       ancestors.find((node) => node.viewId === id),
@@ -640,7 +1010,17 @@ export async function resolveViewToSource(input: {
     const root = nodes[0];
     if (closest) {
       deferred.push(() =>
-        add(file, closest, "xml-id", "medium", 50, closest.viewId, `ancestor #${closest.viewId}`),
+        input.inCompose
+          ? add(file, closest, "xml-id", "low", 25, closest.viewId, "host container")
+          : add(
+              file,
+              closest,
+              "xml-id",
+              "medium",
+              50,
+              closest.viewId,
+              `ancestor #${closest.viewId}`,
+            ),
       );
     } else if (hits.hasContext && root) {
       deferred.push(() => add(file, root, "xml-text", "low", 40, name, "screen context"));
@@ -649,40 +1029,34 @@ export async function resolveViewToSource(input: {
 
   const bindingId = bindingName(shortId);
   const ancestorBindings = new Map([...ancestorIds].map((id) => [bindingName(id), id]));
-  for (const { file, identifiers, literals, tags, isCompose, isKotlin, composables } of jvmFiles) {
-    const lineAt = sourceLineLookup(file.content);
+  for (const {
+    file,
+    identifiers,
+    strings,
+    tags,
+    isCompose,
+    isKotlin,
+    composables,
+    references,
+    patterns,
+    keys,
+    lineAt,
+  } of jvmFiles) {
     const span = (index: number, length = 1) => ({
       startLine: lineAt(index),
       endLine: lineAt(index + length - 1),
     });
-    const references = Array.from(
-      identifiers.matchAll(
-        /\b(?:R\s*\.\s*(id|string|plurals|array)\s*\.\s*([\w$]+)|binding\s*\.\s*([\w$]+))/g,
-      ),
-    );
-    const keys = new Set<string>();
     const matchedIds = new Set<string>();
-    for (const [, type, name, binding] of references) {
-      if (isKotlin) {
+    if (isKotlin && ancestorIds.size) {
+      for (const { type, name, binding } of references) {
         const id = binding ? ancestorBindings.get(binding) : name;
         if ((binding || type === "id") && id && ancestorIds.has(id)) matchedIds.add(id);
       }
-      if (name && type && type !== "id") keys.add(`${type}/${name}`);
+      for (const { tag } of tags) {
+        if (ancestorIds.has(tag)) matchedIds.add(tag);
+      }
     }
-    for (const { tag } of tags) {
-      if (ancestorIds.has(tag)) matchedIds.add(tag);
-    }
-    const strings = Array.from(literals, ([index, literal]) => ({
-      index,
-      length: literal.length,
-      pattern: literal.startsWith('"') && isKotlin ? kotlinTextPattern(literal) : null,
-    })).flatMap(({ index, length, pattern }) => (pattern ? [{ index, length, pattern }] : []));
-    const hits = isKotlin
-      ? siblingHits(
-          strings.map(({ pattern }) => pattern),
-          keys,
-        )
-      : { count: 0, hasContext: false };
+    const hits = isKotlin ? siblingHits(patterns, keys) : { count: 0, hasContext: false };
     pathBonuses.set(
       file.relativePath,
       (screen.screens.has(file.relativePath) ? 25 : 0) +
@@ -693,30 +1067,25 @@ export async function resolveViewToSource(input: {
     for (const { index, tag } of tags) {
       if (shortId && tag === shortId) add(file, span(index), "compose-tag", "high", 100, shortId);
     }
-    for (const { index, length, pattern } of strings) {
-      const penalty = label.matches(pattern.segments ? pattern : formatPattern(pattern.value));
-      if (penalty < Infinity) {
-        add(
-          file,
-          span(index, length),
-          "compose-text",
-          isCompose ? "medium" : "low",
-          (isCompose ? 68 : 28) - penalty,
-          pattern.value,
-        );
-      }
+    const fileLabels = matchLabels(
+      file,
+      "compose-text",
+      isCompose,
+      ({ index, length }: { index: number; length: number }) => span(index, length),
+    );
+    const directBase = isCompose ? 68 : isKotlin ? 28 : 0;
+    for (const string of strings) {
+      fileLabels.match(string, string.pattern, string.symbol, directBase);
     }
     for (const ref of references) {
-      const [, type, name, binding] = ref;
-      const location = span(ref.index, ref[0].length);
+      const { type, name, binding, resource } = ref;
       if (shortId && ((type === "id" && name === shortId) || binding === bindingId)) {
-        add(file, location, "kotlin-id", "medium", 72, shortId);
-      } else if (name && type && type !== "id") {
-        const penalty = label.keys.get(`${type}/${name}`);
-        if (penalty !== undefined)
-          add(file, location, "compose-text", "medium", 68 - penalty, name);
+        add(file, span(ref.index, ref.length), "kotlin-id", "medium", 72, shortId);
+      } else if (resource && name) {
+        fileLabels.match(ref, resource, name, 68, "medium");
       }
     }
+    fileLabels.addChildren();
     if (file.relativePath === activity?.file.relativePath) {
       add(file, span(activity.index), "activity", "low", 20, activity.name);
     } else if (
@@ -728,23 +1097,31 @@ export async function resolveViewToSource(input: {
       );
       add(file, span(declaration?.index ?? 0), "activity", "low", 20, shortClass);
     }
-    if (isCompose && hits.hasContext) {
-      const entry = composables[0];
-      deferred.push(() =>
+    if (
+      isCompose &&
+      (hits.hasContext || (input.inCompose && screen.screens.has(file.relativePath)))
+    ) {
+      deferred.push(() => {
+        const entry = composables()[0];
         add(
           file,
           entry ?? span(0),
           "compose-text",
           "low",
-          40,
+          input.inCompose ? 48 : 40,
           entry?.name ?? NodePath.posix.basename(file.relativePath),
           "screen context",
-        ),
-      );
+        );
+      });
     }
   }
 
-  if (!matches.some(({ kind, confidence }) => kind !== "activity" && confidence !== "low")) {
+  const hasUiMatch = () =>
+    matches.some(({ kind, confidence }) => kind !== "activity" && confidence !== "low");
+  if (!hasUiMatch()) {
+    for (const rowMatch of rowMatches) rowMatch();
+  }
+  if (!hasUiMatch()) {
     for (const contextMatch of deferred) contextMatch();
   }
   for (const { file, includes } of xmlFiles) {
@@ -801,7 +1178,7 @@ export async function resolveAndroidLayoutFile(cwd: string, relativePath: string
     resolveSafeWorkspacePath(root, actualRelative) !== absolutePath ||
     !isAndroidLayoutPath(relativePath) ||
     !isAndroidLayoutPath(actualRelative) ||
-    actualRelative.split(NodePath.sep).some((segment) => ignoredDirectories.has(segment))
+    actualRelative.split(NodePath.sep).slice(0, -1).some(isIgnoredDirectory)
   ) {
     throw new AndroidLayoutRequestError({
       message: "Expected an Android XML layout inside the workspace",

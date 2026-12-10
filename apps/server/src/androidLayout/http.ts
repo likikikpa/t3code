@@ -139,6 +139,9 @@ const resolveBody = Schema.Struct({
   activityName: optionalString,
   ancestorIds: Schema.optionalKey(Schema.Array(Schema.String)),
   siblingTexts: Schema.optionalKey(Schema.Array(Schema.String)),
+  descendantTexts: Schema.optionalKey(Schema.Array(Schema.String)),
+  nearbyTexts: Schema.optionalKey(Schema.Array(Schema.String)),
+  inCompose: Schema.optionalKey(Schema.Boolean),
 });
 const inputBody = Schema.Struct({
   serial: serialField,

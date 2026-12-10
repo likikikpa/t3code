@@ -763,6 +763,230 @@ describe("Android source ranking", () => {
     });
   });
 
+  it("uses both labels on a Compose container and ranks its heading ahead of the subtitle", async () => {
+    await withWorkspace(async (cwd, write) => {
+      const screen = "app/src/main/java/com/demo/app/DetoxScreen.kt";
+      await write(
+        "app/src/main/res/layout/activity_main.xml",
+        '<ViewPager android:id="@+id/pager" />',
+      );
+      await write(
+        "app/src/main/res/values/strings.xml",
+        '<resources><string name="extras">Focus extras</string>' +
+          '<string name="description">Configure %1$s.</string></resources>',
+      );
+      await write(
+        "app/src/main/java/com/demo/app/AnotherScreen.kt",
+        '@Composable fun AnotherScreen() { Text("Configure $options.") }',
+      );
+      await write(
+        screen,
+        [
+          "@Composable fun DetoxScreen() {",
+          "  Button(onClick = {}) {",
+          "    Text(stringResource(R.string.extras))",
+          "    Text(stringResource(R.string.description, settings))",
+          "  }",
+          "}",
+        ].join("\n"),
+      );
+      const matches = await resolveViewToSource({
+        cwd,
+        text: "",
+        descendantTexts: ["Focus extras", "Configure emergency call and mid-session breaks."],
+        nearbyTexts: ["Focus extras"],
+        ancestorIds: ["pager"],
+        inCompose: true,
+      });
+      expect(matches.slice(0, 2)).toMatchObject([
+        {
+          relativePath: screen,
+          startLine: 3,
+          kind: "compose-text",
+          confidence: "medium",
+          reason: "child text",
+          score: 84,
+        },
+        {
+          relativePath: screen,
+          startLine: 4,
+          kind: "compose-text",
+          confidence: "medium",
+          reason: "child text",
+          score: 72,
+        },
+      ]);
+      expect(matches.map(({ reason }) => reason)).not.toContain("host container");
+      expect(matches.map(({ reason }) => reason)).not.toContain("row label");
+      expect(matches[2]).toMatchObject({
+        relativePath: "app/src/main/java/com/demo/app/AnotherScreen.kt",
+        reason: "child text",
+      });
+    });
+  });
+
+  it("uses row labels for textless Compose controls and prioritizes Compose screen context on fallback", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write(
+        "res/layout/activity_main.xml",
+        '<LinearLayout android:id="@+id/outer"><ViewPager android:id="@+id/pager" /></LinearLayout>',
+      );
+      await write(
+        "MainActivity.kt",
+        "class MainActivity { fun init() = setContentView(R.layout.activity_main) }",
+      );
+      await write("Log.java", 'class Log { String label = "Strict mode"; }');
+      await write(
+        "SwitchScreen.kt",
+        [
+          "@Composable fun SwitchScreen() {",
+          "  Row {",
+          '    Text("Strict mode")',
+          "    Switch(checked = enabled, onCheckedChange = {})",
+          "  }",
+          '  Text("Focus settings")',
+          "}",
+        ].join("\n"),
+      );
+      const context = {
+        cwd,
+        activityName: ".MainActivity",
+        ancestorIds: ["pager", "outer"],
+        inCompose: true,
+      };
+      const matches = await resolveViewToSource({
+        ...context,
+        resourceId: "unresolved_switch",
+        nearbyTexts: ["Strict mode"],
+      });
+      expect(matches[0]).toMatchObject({
+        relativePath: "SwitchScreen.kt",
+        startLine: 3,
+        kind: "compose-text",
+        confidence: "medium",
+        reason: "row label",
+        score: 60,
+      });
+      expect(matches.map(({ reason }) => reason)).not.toContain("host container");
+      const fallback = await resolveViewToSource({
+        ...context,
+        siblingTexts: ["Strict mode", "Focus settings"],
+      });
+      expect(fallback.slice(0, 2)).toMatchObject([
+        {
+          relativePath: "SwitchScreen.kt",
+          kind: "compose-text",
+          reason: "screen context",
+          score: 64,
+        },
+        {
+          relativePath: "res/layout/activity_main.xml",
+          kind: "xml-id",
+          confidence: "low",
+          reason: "host container",
+          score: 25,
+        },
+      ]);
+    });
+  });
+
+  it("matches child and row labels in XML and ranks non-UI child strings lower", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write(
+        "res/values/strings.xml",
+        '<resources><plurals name="items"><item quantity="other">%1$d items</item></plurals></resources>',
+      );
+      await write(
+        "res/layout/card.xml",
+        '<LinearLayout><TextView android:text="@plurals/items" /><Switch android:contentDescription="Strict mode" /></LinearLayout>',
+      );
+      await write("Log.java", 'class Log { String label = "3 ITEMS"; }');
+      await write("Log.kt", 'fun log() = "3 ITEMS"');
+      expect(await resolveViewToSource({ cwd, descendantTexts: ["3 ITEMS"] })).toMatchObject([
+        { relativePath: "res/layout/card.xml", kind: "xml-text", reason: "child text", score: 59 },
+        { relativePath: "Log.java", confidence: "low", reason: "child text", score: 30 },
+        { relativePath: "Log.kt", confidence: "low", reason: "child text", score: 30 },
+      ]);
+      expect(await resolveViewToSource({ cwd, nearbyTexts: ["strict mode"] })).toMatchObject([
+        { relativePath: "res/layout/card.xml", kind: "xml-text", reason: "row label", score: 57 },
+      ]);
+    });
+  });
+
+  it("scopes a parent workspace to Android projects and selects the requested package", async () => {
+    await withWorkspace(async (cwd, write) => {
+      const source = "src/main/java/ui/Screen.kt";
+      const layout = "src/main/res/layout/main.xml";
+      const selected = `MyApp/app/${source}`;
+      await write("MyApp/settings.gradle", "include ':app'");
+      await write("MyApp/app/build.gradle.kts", 'android { namespace = "com.demo.app" }');
+      await write("group/OtherApp/AndroidManifest.xml", '<manifest package="com.other.app" />');
+      const folders = [".local", "Android/Sdk", "other-repo", "MyApp/app", "group/OtherApp"];
+      for (const folder of folders) {
+        await write(`${folder}/${source}`, '@Composable fun Screen() { Text("Open") }');
+        await write(`${folder}/${layout}`, '<TextView android:text="Open" />');
+      }
+      for (const folder of [".local", "Android/Sdk"]) {
+        await write(`${folder}/settings.gradle`, "");
+        await write(`${folder}/build.gradle`, 'android { applicationId "com.demo.app" }');
+      }
+      await write(`MyApp/.cache/${source}`, '@Composable fun Screen() { Text("Open") }');
+      await write(`MyApp/node_modules/${layout}`, '<TextView android:text="Open" />');
+
+      const matches = await resolveViewToSource({ cwd, packageName: "com.demo.app", text: "Open" });
+      expect(matches.map(({ relativePath, absolutePath }) => [relativePath, absolutePath])).toEqual(
+        [
+          [`MyApp/app/${layout}`, NodePath.join(cwd, `MyApp/app/${layout}`)],
+          [selected, NodePath.join(cwd, selected)],
+        ],
+      );
+      const otherPackage = await resolveViewToSource({
+        cwd,
+        packageName: "com.other.app",
+        text: "Open",
+      });
+      expect(otherPackage.map(({ relativePath }) => relativePath)).toEqual([
+        `group/OtherApp/${layout}`,
+        `group/OtherApp/${source}`,
+      ]);
+      const workspace = await scanAndroidWorkspace(cwd);
+      expect(workspace.xmlLayouts.map(({ relativePath }) => relativePath)).toEqual([
+        `MyApp/app/${layout}`,
+        `group/OtherApp/${layout}`,
+      ]);
+      expect(workspace.composeFiles.map(({ relativePath }) => relativePath)).toEqual([
+        selected,
+        `group/OtherApp/${source}`,
+      ]);
+    });
+  });
+
+  it("refreshes cached Kotlin, layout nodes, and string resources after an immediate edit", async () => {
+    await withWorkspace(async (cwd, write) => {
+      const layout = "res/layout/main.xml";
+      const strings = "res/values/strings.xml";
+      const screen = "Screen.kt";
+      await write(layout, '<TextView android:text="@string/label" />');
+      await write(strings, '<resources><string name="label">Before</string></resources>');
+      await write(screen, '@Composable fun Screen() { Text("Before") }');
+      const input = { cwd, descendantTexts: ["Before"] };
+      expect((await resolveViewToSource(input)).map(({ relativePath }) => relativePath)).toEqual([
+        layout,
+        screen,
+      ]);
+
+      await write(layout, '\n<TextView android:text="@string/label" />');
+      await write(strings, '<resources><string name="label">Latest</string></resources>');
+      await write(screen, '\n@Composable fun Screen() { Text("Latest") }');
+      const updated = await resolveViewToSource({ cwd, descendantTexts: ["Latest"] });
+      expect(updated.map(({ relativePath, startLine }) => [relativePath, startLine])).toEqual([
+        [layout, 2],
+        [screen, 2],
+      ]);
+      expect(await resolveViewToSource(input)).toEqual([]);
+    });
+  });
+
   it("populates resource tokens on read and edit, with default qualifiers and safe one-hop aliases", async () => {
     await withWorkspace(async (cwd, write) => {
       const relativePath = "res/layout/screen.xml";
