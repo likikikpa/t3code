@@ -96,6 +96,8 @@ export interface AndroidSourceMatch {
   readonly confidence: AndroidSourceMatchConfidence;
   readonly symbol: string;
   readonly snippet: string;
+  readonly score?: number;
+  readonly reason?: string;
 }
 
 export interface AndroidResolveRequest {
@@ -103,9 +105,69 @@ export interface AndroidResolveRequest {
   readonly resourceId?: string;
   readonly text?: string;
   readonly contentDesc?: string;
+  readonly hint?: string;
   readonly className?: string;
   readonly packageName?: string;
   readonly activityName?: string;
+  readonly ancestorIds?: ReadonlyArray<string>;
+  readonly siblingTexts?: ReadonlyArray<string>;
+}
+
+export type AndroidDeviceActionKind =
+  | "dark-mode"
+  | "light-mode"
+  | "font-scale"
+  | "rotate-portrait"
+  | "rotate-landscape"
+  | "rotate-auto"
+  | "relaunch";
+
+export interface AndroidDeviceActionRequest {
+  readonly serial: string;
+  readonly action: AndroidDeviceActionKind;
+  readonly value?: number;
+  readonly packageName?: string;
+}
+
+export interface AndroidLogcatEntry {
+  readonly timestamp: string;
+  readonly pid: string;
+  readonly level: string;
+  readonly tag: string;
+  readonly message: string;
+}
+
+export interface AndroidLogcatCrash {
+  readonly summary: string;
+  readonly stackTrace: string;
+}
+
+export interface AndroidLogcatResponse {
+  readonly pid: string | null;
+  readonly entries: ReadonlyArray<AndroidLogcatEntry>;
+  readonly crashes: ReadonlyArray<AndroidLogcatCrash>;
+}
+
+export interface AndroidBuildInstallRequest {
+  readonly cwd: string;
+  readonly serial: string;
+  readonly task?: string;
+  readonly packageName?: string;
+}
+
+export interface AndroidBuildInstallResponse {
+  readonly ok: boolean;
+  readonly task: string;
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly outputTail: string;
+  readonly launched: boolean;
+}
+
+export interface AndroidXmlResources {
+  readonly strings: Readonly<Record<string, string>>;
+  readonly colors: Readonly<Record<string, string>>;
+  readonly dimens: Readonly<Record<string, string>>;
 }
 
 export interface XmlLayoutNode {
@@ -126,6 +188,7 @@ export interface XmlLayoutDocument {
   readonly absolutePath: string;
   readonly root: XmlLayoutNode | null;
   readonly lineCount: number;
+  readonly resources?: AndroidXmlResources;
 }
 
 export interface ComposeEntry {
@@ -214,11 +277,16 @@ export function fetchAndroidDevices(
 export function fetchAndroidSnapshot(
   environmentId: EnvironmentId,
   serial: string,
+  options?: { readonly includeHierarchy?: boolean },
 ): Promise<ApiResult<AndroidScreenSnapshot>> {
+  const params = new URLSearchParams({ serial });
+  if (options?.includeHierarchy === false) {
+    params.set("includeHierarchy", "false");
+  }
   return settle(
     androidLayoutRequest<AndroidScreenSnapshot>(
       environmentId,
-      `/api/android-layout/snapshot?serial=${encodeURIComponent(serial)}`,
+      `/api/android-layout/snapshot?${params.toString()}`,
     ),
   );
 }
@@ -232,6 +300,53 @@ export function sendAndroidInput(
       method: "POST",
       body: input,
     }),
+  );
+}
+
+export function sendAndroidDeviceAction(
+  environmentId: EnvironmentId,
+  input: AndroidDeviceActionRequest,
+): Promise<ApiResult<{ readonly ok: true }>> {
+  return settle(
+    androidLayoutRequest<{ readonly ok: true }>(
+      environmentId,
+      "/api/android-layout/device-action",
+      { method: "POST", body: input },
+    ),
+  );
+}
+
+export function fetchAndroidLogcat(
+  environmentId: EnvironmentId,
+  input: {
+    readonly serial: string;
+    readonly packageName?: string;
+    readonly level?: "E" | "W" | "I" | "D";
+    readonly limit?: number;
+  },
+): Promise<ApiResult<AndroidLogcatResponse>> {
+  const params = new URLSearchParams({ serial: input.serial });
+  if (input.packageName) params.set("packageName", input.packageName);
+  if (input.level) params.set("level", input.level);
+  if (input.limit !== undefined) params.set("limit", String(input.limit));
+  return settle(
+    androidLayoutRequest<AndroidLogcatResponse>(
+      environmentId,
+      `/api/android-layout/logcat?${params.toString()}`,
+    ),
+  );
+}
+
+export function runAndroidBuildInstall(
+  environmentId: EnvironmentId,
+  input: AndroidBuildInstallRequest,
+): Promise<ApiResult<AndroidBuildInstallResponse>> {
+  return settle(
+    androidLayoutRequest<AndroidBuildInstallResponse>(
+      environmentId,
+      "/api/android-layout/build-install",
+      { method: "POST", body: input },
+    ),
   );
 }
 

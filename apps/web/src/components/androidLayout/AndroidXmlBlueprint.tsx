@@ -9,10 +9,13 @@ import {
 } from "react";
 import { cn } from "../../lib/utils";
 import { observeResize } from "../../lib/observeResize";
-import type { XmlLayoutNode } from "./androidLayoutApi";
+import type { AndroidXmlResources, XmlLayoutNode } from "./androidLayoutApi";
+import { androidColorToCss, resolveAndroidResourceToken } from "./androidLayout.logic";
 
 export interface AndroidXmlBlueprintProps {
   readonly root: XmlLayoutNode | null;
+  readonly resources?: AndroidXmlResources | undefined;
+  readonly frameWidthDp?: number | undefined;
   readonly selectedId: string | null;
   readonly hoveredId: string | null;
   readonly onSelect: (node: XmlLayoutNode) => void;
@@ -21,7 +24,7 @@ export interface AndroidXmlBlueprintProps {
   readonly className?: string;
 }
 
-const FRAME_WIDTH_DP = 360;
+const DEFAULT_FRAME_WIDTH_DP = 360;
 const FRAME_MIN_HEIGHT_DP = 720;
 
 type LeafKind =
@@ -84,9 +87,13 @@ function parentKindOf(node: XmlLayoutNode): ParentKind {
   return orientation === "vertical" || node.shortTag === "TableLayout" ? "column" : "row";
 }
 
-function parseDp(value: string | undefined): number | null {
+function parseDp(
+  value: string | undefined,
+  resources: AndroidXmlResources | undefined,
+): number | null {
   if (value === undefined) return null;
-  const match = /^(-?\d+(?:\.\d+)?)\s*(dp|dip|sp|px)?$/.exec(value.trim());
+  const resolved = resolveAndroidResourceToken(value, resources);
+  const match = /^(-?\d+(?:\.\d+)?)\s*(dp|dip|sp|px)?$/.exec(resolved.trim());
   if (!match) return null;
   const parsed = Number(match[1]);
   return Number.isFinite(parsed) ? parsed : null;
@@ -96,13 +103,18 @@ function isMatchParent(value: string | undefined): boolean {
   return value === "match_parent" || value === "fill_parent";
 }
 
-function sizeStyle(node: XmlLayoutNode, parent: ParentKind, isRoot: boolean): CSSProperties {
+function sizeStyle(
+  node: XmlLayoutNode,
+  parent: ParentKind,
+  isRoot: boolean,
+  resources: AndroidXmlResources | undefined,
+): CSSProperties {
   const style: CSSProperties = {};
   const width = node.attributes["android:layout_width"];
   const height = node.attributes["android:layout_height"];
   const weight = Number(node.attributes["android:layout_weight"] ?? 0);
-  const widthDp = parseDp(width);
-  const heightDp = parseDp(height);
+  const widthDp = parseDp(width, resources);
+  const heightDp = parseDp(height, resources);
   const weighted = Number.isFinite(weight) && weight > 0 && parent !== "stack";
 
   if (isRoot) {
@@ -138,14 +150,14 @@ function sizeStyle(node: XmlLayoutNode, parent: ParentKind, isRoot: boolean): CS
   return style;
 }
 
-function labelText(node: XmlLayoutNode): string {
-  return (
+function labelText(node: XmlLayoutNode, resources: AndroidXmlResources | undefined): string {
+  const raw =
     node.text ||
     node.attributes["android:text"] ||
     node.attributes["android:hint"] ||
     node.attributes["android:contentDescription"] ||
-    ""
-  );
+    "";
+  return raw ? resolveAndroidResourceToken(raw, resources) : "";
 }
 
 function shortViewId(viewId: string): string {
@@ -260,6 +272,7 @@ function leafMinSize(kind: LeafKind): CSSProperties {
 
 interface BlueprintNodeProps {
   readonly node: XmlLayoutNode;
+  readonly resources?: AndroidXmlResources | undefined;
   readonly parent: ParentKind;
   readonly isRoot: boolean;
   readonly selectedId: string | null;
@@ -270,30 +283,45 @@ interface BlueprintNodeProps {
 }
 
 function BlueprintNode(props: BlueprintNodeProps) {
-  const { node, parent, isRoot, selectedId, hoveredId } = props;
+  const { node, resources, parent, isRoot, selectedId, hoveredId } = props;
   const container = isContainer(node);
   const kind = container ? "generic" : leafKindOf(node.shortTag);
   const layoutKind = container ? parentKindOf(node) : "stack";
   const isSelected = selectedId === node.id;
   const isHovered = hoveredId === node.id;
   const viewId = shortViewId(node.viewId);
-  const text = labelText(node);
+  const text = labelText(node, resources);
   const gravity = node.attributes["android:gravity"] ?? "";
 
+  const textColor = androidColorToCss(
+    node.attributes["android:textColor"]
+      ? resolveAndroidResourceToken(node.attributes["android:textColor"], resources)
+      : undefined,
+  );
+  const bgColor = androidColorToCss(
+    node.attributes["android:background"]
+      ? resolveAndroidResourceToken(node.attributes["android:background"], resources)
+      : undefined,
+  );
+  const paddingDp = parseDp(node.attributes["android:padding"], resources);
+
   const style: CSSProperties = {
-    ...sizeStyle(node, parent, isRoot),
+    ...sizeStyle(node, parent, isRoot, resources),
     ...(container ? {} : leafMinSize(kind)),
+    ...(textColor ? { color: textColor } : {}),
+    ...(bgColor && !isSelected && !isHovered ? { backgroundColor: bgColor } : {}),
   };
   if (node.attributes["android:visibility"] === "gone") style.display = "none";
   if (node.attributes["android:visibility"] === "invisible") style.opacity = 0.35;
 
+  const containerPadding = paddingDp !== null ? Math.min(36, Math.max(8, paddingDp)) : 14;
   const containerFlow: CSSProperties = container
     ? {
         display: "flex",
         flexDirection: layoutKind === "row" ? "row" : "column",
         gap: layoutKind === "stack" ? 6 : 4,
-        padding: 14,
-        paddingTop: 16,
+        padding: containerPadding,
+        paddingTop: Math.max(16, containerPadding),
         alignItems: gravity.includes("center") ? "center" : undefined,
         justifyContent: gravity.includes("center_vertical") ? "center" : undefined,
       }
@@ -352,7 +380,8 @@ function BlueprintNode(props: BlueprintNodeProps) {
 
 /** Android Studio-style blueprint of a parsed layout inside a phone-shaped frame. */
 export function AndroidXmlBlueprint(props: AndroidXmlBlueprintProps) {
-  const { root, onHover } = props;
+  const { root, resources, onHover } = props;
+  const frameWidthDp = props.frameWidthDp ?? DEFAULT_FRAME_WIDTH_DP;
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
   const [wrapperWidth, setWrapperWidth] = useState(0);
@@ -369,13 +398,13 @@ export function AndroidXmlBlueprint(props: AndroidXmlBlueprintProps) {
     });
   }, []);
 
-  const scale = wrapperWidth > 0 ? Math.min(1.25, (wrapperWidth - 2) / FRAME_WIDTH_DP) : 0.6;
+  const scale = wrapperWidth > 0 ? Math.min(1.25, (wrapperWidth - 2) / frameWidthDp) : 0.6;
 
   return (
     <div
       ref={wrapperRef}
       className={cn(
-        "relative mx-auto w-full max-w-[460px] overflow-hidden rounded-2xl border-2 border-border bg-background",
+        "relative mx-auto w-full max-w-[520px] overflow-hidden rounded-2xl border-2 border-border bg-background",
         props.className,
       )}
       style={{ height: innerHeight * scale + 2 }}
@@ -395,7 +424,7 @@ export function AndroidXmlBlueprint(props: AndroidXmlBlueprintProps) {
         ref={innerRef}
         className="relative origin-top-left"
         style={{
-          width: FRAME_WIDTH_DP,
+          width: frameWidthDp,
           minHeight: FRAME_MIN_HEIGHT_DP,
           transform: `scale(${scale})`,
         }}
@@ -408,6 +437,7 @@ export function AndroidXmlBlueprint(props: AndroidXmlBlueprintProps) {
           <div className="flex flex-col" style={{ minHeight: FRAME_MIN_HEIGHT_DP }}>
             <BlueprintNode
               node={root}
+              resources={resources}
               parent="stack"
               isRoot
               selectedId={props.selectedId}

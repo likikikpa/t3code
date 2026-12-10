@@ -1,8 +1,10 @@
 import type { PreviewAnnotationPayload, PreviewAnnotationScreenshot } from "@t3tools/contracts";
 import type {
+  AndroidLogcatCrash,
   AndroidSourceMatch,
   AndroidViewBounds,
   AndroidViewNode,
+  AndroidXmlResources,
   ComposeEntry,
   XmlLayoutNode,
 } from "./androidLayoutApi";
@@ -25,29 +27,39 @@ interface HitCandidate {
   readonly area: number;
 }
 
-function isBetterHit(candidate: HitCandidate, current: HitCandidate | null): boolean {
-  if (current === null) return true;
-  if (candidate.depth !== current.depth) return candidate.depth > current.depth;
-  // Same depth: smaller box wins; on a tie, the later sibling is drawn on top.
-  return candidate.area <= current.area;
-}
-
-function collectHit(
+function collectHitsAll(
   node: AndroidViewNode,
   x: number,
   y: number,
   depth: number,
-): HitCandidate | null {
-  if (!boundsContain(node.bounds, x, y)) return null;
+  order: { value: number },
+  out: Array<HitCandidate & { readonly order: number }>,
+): void {
+  if (!boundsContain(node.bounds, x, y)) return;
   const area = boundsArea(node.bounds);
-  let best: HitCandidate | null = area > 0 ? { node, depth, area } : null;
-  for (const child of node.children) {
-    const hit = collectHit(child, x, y, depth + 1);
-    if (hit !== null && isBetterHit(hit, best)) {
-      best = hit;
-    }
+  if (area > 0) {
+    out.push({ node, depth, area, order: order.value++ });
   }
-  return best;
+  for (const child of node.children) {
+    collectHitsAll(child, x, y, depth + 1, order, out);
+  }
+}
+
+/** Returns all non-empty nodes containing the pixel point, ordered deepest & smallest first. */
+export function hitTestAndroidViewsAll(
+  root: AndroidViewNode | null,
+  pxX: number,
+  pxY: number,
+): AndroidViewNode[] {
+  if (root === null) return [];
+  const hits: Array<HitCandidate & { readonly order: number }> = [];
+  collectHitsAll(root, pxX, pxY, 0, { value: 0 }, hits);
+  hits.sort((a, b) => {
+    if (a.depth !== b.depth) return b.depth - a.depth;
+    if (a.area !== b.area) return a.area - b.area;
+    return b.order - a.order;
+  });
+  return hits.map((hit) => hit.node);
 }
 
 /** Returns the deepest, smallest, non-empty node whose bounds contain the pixel point. */
@@ -56,8 +68,160 @@ export function hitTestAndroidView(
   pxX: number,
   pxY: number,
 ): AndroidViewNode | null {
+  return hitTestAndroidViewsAll(root, pxX, pxY)[0] ?? null;
+}
+
+export function collectVisibleNodes(root: AndroidViewNode | null, limit = 160): AndroidViewNode[] {
+  if (root === null) return [];
+  const result: AndroidViewNode[] = [];
+  const stack: AndroidViewNode[] = [root];
+  while (stack.length > 0 && result.length < limit) {
+    const node = stack.pop();
+    if (!node) break;
+    if (boundsArea(node.bounds) > 0) {
+      result.push(node);
+    }
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      const child = node.children[i];
+      if (child) stack.push(child);
+    }
+  }
+  return result;
+}
+
+export function isSystemUiPackage(packageName: string): boolean {
+  return packageName === "com.android.systemui";
+}
+
+function pruneSystemUi(node: AndroidViewNode): AndroidViewNode | null {
+  if (
+    isSystemUiPackage(node.packageName) &&
+    node.children.every((child) => isSystemUiPackage(child.packageName))
+  ) {
+    return null;
+  }
+  const keptChildren: AndroidViewNode[] = [];
+  for (const child of node.children) {
+    const pruned = pruneSystemUi(child);
+    if (pruned !== null) keptChildren.push(pruned);
+  }
+  if (isSystemUiPackage(node.packageName) && keptChildren.length === 0) {
+    return null;
+  }
+  if (
+    keptChildren.length === node.children.length &&
+    keptChildren.every((child, index) => child === node.children[index])
+  ) {
+    return node;
+  }
+  return { ...node, children: keptChildren };
+}
+
+/** Removes `com.android.systemui` subtrees when inspecting a non-system app. */
+export function filterSystemUiTree(
+  root: AndroidViewNode | null,
+  focusedPackage: string | null,
+): AndroidViewNode | null {
   if (root === null) return null;
-  return collectHit(root, pxX, pxY, 0)?.node ?? null;
+  if (focusedPackage === "com.android.systemui") return root;
+  return pruneSystemUi(root) ?? root;
+}
+
+function isFrameworkResourceId(resourceId: string): boolean {
+  return resourceId.startsWith("android:id/") || resourceId.startsWith("com.android.systemui:id/");
+}
+
+/** Extracts ancestor short IDs (closest first) and nearby screen texts for source resolution. */
+export function extractResolveContext(
+  root: AndroidViewNode | null,
+  node: AndroidViewNode,
+): { readonly ancestorIds: string[]; readonly siblingTexts: string[] } {
+  const breadcrumb = getNodeBreadcrumb(root, node.id);
+  const ancestorIds: string[] = [];
+  const seenAncestors = new Set<string>();
+  for (let i = breadcrumb.length - 2; i >= 0; i--) {
+    const ancestor = breadcrumb[i];
+    if (!ancestor?.shortId || isFrameworkResourceId(ancestor.resourceId)) continue;
+    if (!seenAncestors.has(ancestor.shortId)) {
+      seenAncestors.add(ancestor.shortId);
+      ancestorIds.push(ancestor.shortId);
+    }
+  }
+
+  const siblingTexts: string[] = [];
+  const seenTexts = new Set<string>(
+    [node.text, node.contentDesc, node.hint].map((value) => value.trim()).filter(Boolean),
+  );
+  const addText = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (trimmed.length < 2 || trimmed.length > 80 || seenTexts.has(trimmed)) return;
+    seenTexts.add(trimmed);
+    siblingTexts.push(trimmed);
+  };
+  const collectSubtreeTexts = (subtree: AndroidViewNode) => {
+    const stack: AndroidViewNode[] = [subtree];
+    while (stack.length > 0 && siblingTexts.length < 16) {
+      const current = stack.pop();
+      if (!current) break;
+      if (current.id !== node.id) {
+        addText(current.text);
+        addText(current.contentDesc);
+        addText(current.hint);
+      }
+      for (let i = current.children.length - 1; i >= 0; i--) {
+        const child = current.children[i];
+        if (child) stack.push(child);
+      }
+    }
+  };
+
+  // Prefer closest parent/grandparent subtrees first, then full root.
+  for (let i = breadcrumb.length - 2; i >= 0 && siblingTexts.length < 16; i--) {
+    const ancestor = breadcrumb[i];
+    if (ancestor) collectSubtreeTexts(ancestor);
+  }
+  if (root && siblingTexts.length < 16) {
+    collectSubtreeTexts(root);
+  }
+  return { ancestorIds, siblingTexts };
+}
+
+export function resolveAndroidResourceToken(
+  value: string,
+  resources: AndroidXmlResources | undefined,
+): string {
+  if (!resources) return value;
+  const trimmed = value.trim();
+  if (trimmed.startsWith("@string/")) {
+    return resources.strings[trimmed.slice(8)] ?? value;
+  }
+  if (trimmed.startsWith("@color/")) {
+    return resources.colors[trimmed.slice(7)] ?? value;
+  }
+  if (trimmed.startsWith("@dimen/")) {
+    return resources.dimens[trimmed.slice(7)] ?? value;
+  }
+  return value;
+}
+
+/** Converts Android `#RGB`, `#ARGB`, `#RRGGBB`, or `#AARRGGBB` into a safe CSS color string. */
+export function androidColorToCss(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-f]{3}$/i.test(trimmed) || /^#[0-9a-f]{6}$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^#[0-9a-f]{4}$/i.test(trimmed)) {
+    const a = trimmed[1]!;
+    const rgb = trimmed.slice(2);
+    return `#${rgb}${a}`;
+  }
+  if (/^#[0-9a-f]{8}$/i.test(trimmed)) {
+    const aa = trimmed.slice(1, 3);
+    const rrggbb = trimmed.slice(3);
+    return `#${rrggbb}${aa}`;
+  }
+  return undefined;
 }
 
 export function findNodeById<T extends TreeNode<T>>(root: T | null, id: string): T | null {
@@ -517,6 +681,207 @@ export function buildComposeEntryAnnotation(input: {
   };
 }
 
+export interface MultiLiveViewItem {
+  readonly node: AndroidViewNode;
+  readonly breadcrumb: ReadonlyArray<AndroidViewNode>;
+  readonly matches: ReadonlyArray<AndroidSourceMatch>;
+}
+
+export function buildMultiLiveViewAnnotation(input: {
+  items: ReadonlyArray<MultiLiveViewItem>;
+  focusedActivity?: string | null;
+  screenshot?: CroppedElementImage | null;
+}): PreviewAnnotationPayload {
+  const { items, focusedActivity, screenshot } = input;
+  const createdAt = new Date().toISOString();
+  const id = createAndroidAnnotationId("live");
+  const pageTitle = focusedActivity ? `Android Live · ${focusedActivity}` : "Android Live Device";
+  const firstPackage = items[0]?.node.packageName || "screen";
+  const pageUrl = `android://device/${encodeURIComponent(focusedActivity || firstPackage)}`;
+
+  const labels = items.slice(0, 3).map(({ node }) => viewNodeLabel(node));
+  const summaryPrefix =
+    items.length <= 2
+      ? labels.join(" + ")
+      : `${items.length} views (${labels.slice(0, 2).join(", ")}…)`;
+  const comment = truncate(summaryPrefix, 48);
+
+  const elements = items.map(({ node, breadcrumb, matches }, index) => {
+    const top = matches[0] ?? null;
+    const metaLines: string[] = [];
+    if (top) {
+      const range =
+        top.endLine > top.startLine ? `${top.startLine}-${top.endLine}` : `${top.startLine}`;
+      metaLines.push(
+        `file: ${top.absolutePath}:${range} (${top.kind}, ${top.confidence} confidence)`,
+      );
+    } else {
+      metaLines.push("file: not resolved");
+    }
+    if (node.shortId) metaLines.push(`id: @+id/${node.shortId}`);
+    metaLines.push(`widget: ${node.className || node.shortClass}`);
+    if (node.text) metaLines.push(`text: "${truncate(node.text, MAX_VALUE_CHARS)}"`);
+    if (node.contentDesc) {
+      metaLines.push(`content-desc: "${truncate(node.contentDesc, MAX_VALUE_CHARS)}"`);
+    }
+    if (node.hint) metaLines.push(`hint: "${truncate(node.hint, MAX_VALUE_CHARS)}"`);
+    const { bounds } = node;
+    metaLines.push(
+      `bounds: [${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}] (${bounds.width}×${bounds.height}px)`,
+    );
+    if (breadcrumb.length > 0) {
+      metaLines.push(`hierarchy: ${breadcrumb.map(viewNodeLabel).join(" > ")}`);
+    }
+    return {
+      id: `element_${index + 1}`,
+      rect: {
+        x: bounds.left,
+        y: bounds.top,
+        width: bounds.width,
+        height: bounds.height,
+      },
+      element: {
+        pageUrl,
+        pageTitle,
+        tagName: node.shortClass || "view",
+        selector: `#${index + 1} ${viewNodeLabel(node)}`,
+        htmlPreview: top?.snippet ? trimSnippet(top.snippet) : liveViewFallbackPreview(node),
+        componentName: top?.symbol || node.className || node.shortClass,
+        source: top
+          ? {
+              functionName: top.symbol || null,
+              fileName: top.relativePath,
+              lineNumber: top.startLine,
+              columnNumber: null,
+            }
+          : null,
+        stack: [],
+        styles: metaLines.join("\n"),
+        pickedAt: createdAt,
+      },
+    };
+  });
+
+  const unionRect = elements.reduce(
+    (acc, { rect }) => {
+      const right = Math.max(acc.x + acc.width, rect.x + rect.width);
+      const bottom = Math.max(acc.y + acc.height, rect.y + rect.height);
+      const x = Math.min(acc.x, rect.x);
+      const y = Math.min(acc.y, rect.y);
+      return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
+    },
+    elements[0]?.rect ?? { x: 0, y: 0, width: 0, height: 0 },
+  );
+
+  const annotationScreenshot: PreviewAnnotationScreenshot | null = screenshot
+    ? {
+        dataUrl: screenshot.dataUrl,
+        width: screenshot.width,
+        height: screenshot.height,
+        cropRect: unionRect,
+      }
+    : null;
+
+  return {
+    id,
+    pageUrl,
+    pageTitle,
+    comment,
+    elements,
+    regions: [],
+    strokes: [],
+    styleChanges: [],
+    screenshot: annotationScreenshot,
+    createdAt,
+  };
+}
+
+export function buildLogcatCrashAnnotation(input: {
+  packageName?: string | null;
+  crash: AndroidLogcatCrash;
+}): PreviewAnnotationPayload {
+  const { packageName, crash } = input;
+  const createdAt = new Date().toISOString();
+  const id = createAndroidAnnotationId("live");
+  const target = packageName || "device";
+  const pageUrl = `android://logcat/${encodeURIComponent(target)}`;
+  const pageTitle = packageName ? `Android Logcat · ${packageName}` : "Android Logcat";
+  const comment = truncate(`Crash: ${crash.summary}`, 48);
+
+  return {
+    id,
+    pageUrl,
+    pageTitle,
+    comment,
+    elements: [
+      {
+        id: "crash_1",
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+        element: {
+          pageUrl,
+          pageTitle,
+          tagName: "logcat",
+          selector: truncate(crash.summary, 120),
+          htmlPreview: crash.stackTrace.slice(0, 3500),
+          componentName: packageName ?? null,
+          source: null,
+          stack: [],
+          styles: `package: ${target}`,
+          pickedAt: createdAt,
+        },
+      },
+    ],
+    regions: [],
+    strokes: [],
+    styleChanges: [],
+    screenshot: null,
+    createdAt,
+  };
+}
+
+export function buildGradleErrorAnnotation(input: {
+  task: string;
+  exitCode: number;
+  outputTail: string;
+}): PreviewAnnotationPayload {
+  const { task, exitCode, outputTail } = input;
+  const createdAt = new Date().toISOString();
+  const id = createAndroidAnnotationId("xml");
+  const pageUrl = `android://gradle/${encodeURIComponent(task)}`;
+  const pageTitle = `Gradle · ${task}`;
+  const comment = truncate(`Gradle failed: ${task} (exit ${exitCode})`, 48);
+
+  return {
+    id,
+    pageUrl,
+    pageTitle,
+    comment,
+    elements: [
+      {
+        id: "gradle_1",
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+        element: {
+          pageUrl,
+          pageTitle,
+          tagName: "gradle",
+          selector: `./gradlew ${task}`,
+          htmlPreview: outputTail.slice(-3500),
+          componentName: task,
+          source: null,
+          stack: [],
+          styles: `task: ${task}\nexitCode: ${exitCode}`,
+          pickedAt: createdAt,
+        },
+      },
+    ],
+    regions: [],
+    strokes: [],
+    styleChanges: [],
+    screenshot: null,
+    createdAt,
+  };
+}
+
 /** Appends a block to the draft with blank-line separation, preserving existing text. */
 export function appendTextToComposerPrompt(currentPrompt: string, snippet: string): string {
   const block = snippet.replace(/^\s+|\s+$/g, "");
@@ -547,17 +912,24 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
 }
 
 /**
- * Crops the element (plus padding) out of a full-screen screenshot and draws a
- * highlight outline around the element itself.
+ * Crops the union of one or more elements (plus padding) out of a full-screen screenshot
+ * and draws numbered highlight outlines around each element.
  */
-export async function cropElementImageFromDataUrl(
+export async function cropMultiElementsImageFromDataUrl(
   imageDataUrl: string,
-  bounds: AndroidViewBounds,
+  boundsList: ReadonlyArray<AndroidViewBounds>,
   screenWidth: number,
   screenHeight: number,
   fileName: string,
 ): Promise<CroppedElementImage | null> {
-  if (typeof document === "undefined" || screenWidth <= 0 || screenHeight <= 0) return null;
+  if (
+    typeof document === "undefined" ||
+    boundsList.length === 0 ||
+    screenWidth <= 0 ||
+    screenHeight <= 0
+  ) {
+    return null;
+  }
   const image = await loadImage(imageDataUrl);
   if (image === null) return null;
 
@@ -565,16 +937,25 @@ export async function cropElementImageFromDataUrl(
   const scaleY = image.naturalHeight / screenHeight;
   const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
-  const elementLeft = clamp(bounds.left * scaleX, 0, image.naturalWidth);
-  const elementTop = clamp(bounds.top * scaleY, 0, image.naturalHeight);
-  const elementRight = clamp(bounds.right * scaleX, 0, image.naturalWidth);
-  const elementBottom = clamp(bounds.bottom * scaleY, 0, image.naturalHeight);
-  if (elementRight - elementLeft < 1 || elementBottom - elementTop < 1) return null;
+  const rects = boundsList
+    .map((bounds) => ({
+      left: clamp(bounds.left * scaleX, 0, image.naturalWidth),
+      top: clamp(bounds.top * scaleY, 0, image.naturalHeight),
+      right: clamp(bounds.right * scaleX, 0, image.naturalWidth),
+      bottom: clamp(bounds.bottom * scaleY, 0, image.naturalHeight),
+    }))
+    .filter((rect) => rect.right - rect.left >= 1 && rect.bottom - rect.top >= 1);
+  if (rects.length === 0) return null;
 
-  const cropLeft = clamp(elementLeft - CROP_PADDING_PX, 0, image.naturalWidth);
-  const cropTop = clamp(elementTop - CROP_PADDING_PX, 0, image.naturalHeight);
-  const cropRight = clamp(elementRight + CROP_PADDING_PX, 0, image.naturalWidth);
-  const cropBottom = clamp(elementBottom + CROP_PADDING_PX, 0, image.naturalHeight);
+  const unionLeft = Math.min(...rects.map((rect) => rect.left));
+  const unionTop = Math.min(...rects.map((rect) => rect.top));
+  const unionRight = Math.max(...rects.map((rect) => rect.right));
+  const unionBottom = Math.max(...rects.map((rect) => rect.bottom));
+
+  const cropLeft = clamp(unionLeft - CROP_PADDING_PX, 0, image.naturalWidth);
+  const cropTop = clamp(unionTop - CROP_PADDING_PX, 0, image.naturalHeight);
+  const cropRight = clamp(unionRight + CROP_PADDING_PX, 0, image.naturalWidth);
+  const cropBottom = clamp(unionBottom + CROP_PADDING_PX, 0, image.naturalHeight);
   const cropWidth = Math.max(1, Math.round(cropRight - cropLeft));
   const cropHeight = Math.max(1, Math.round(cropBottom - cropTop));
 
@@ -585,15 +966,31 @@ export async function cropElementImageFromDataUrl(
   if (context === null) return null;
 
   context.drawImage(image, cropLeft, cropTop, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight);
-  context.lineWidth = 2;
-  context.strokeStyle = "rgba(59, 130, 246, 0.95)";
-  context.fillStyle = "rgba(59, 130, 246, 0.12)";
-  const outlineX = elementLeft - cropLeft;
-  const outlineY = elementTop - cropTop;
-  const outlineWidth = elementRight - elementLeft;
-  const outlineHeight = elementBottom - elementTop;
-  context.fillRect(outlineX, outlineY, outlineWidth, outlineHeight);
-  context.strokeRect(outlineX + 1, outlineY + 1, outlineWidth - 2, outlineHeight - 2);
+  const showNumbers = rects.length > 1;
+  rects.forEach((rect, index) => {
+    const outlineX = rect.left - cropLeft;
+    const outlineY = rect.top - cropTop;
+    const outlineWidth = rect.right - rect.left;
+    const outlineHeight = rect.bottom - rect.top;
+    context.lineWidth = 2;
+    context.strokeStyle = "rgba(59, 130, 246, 0.95)";
+    context.fillStyle = "rgba(59, 130, 246, 0.12)";
+    context.fillRect(outlineX, outlineY, outlineWidth, outlineHeight);
+    context.strokeRect(outlineX + 1, outlineY + 1, outlineWidth - 2, outlineHeight - 2);
+    if (showNumbers) {
+      const badgeText = String(index + 1);
+      context.font = "bold 12px sans-serif";
+      const badgeSize = 18;
+      const bx = clamp(outlineX, 0, cropWidth - badgeSize);
+      const by = clamp(outlineY, 0, cropHeight - badgeSize);
+      context.fillStyle = "rgba(37, 99, 235, 0.95)";
+      context.fillRect(bx, by, badgeSize, badgeSize);
+      context.fillStyle = "#ffffff";
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      context.fillText(badgeText, bx + badgeSize / 2, by + badgeSize / 2);
+    }
+  });
 
   const dataUrl = canvas.toDataURL("image/png");
   const blob = await canvasToBlob(canvas);
@@ -605,6 +1002,26 @@ export async function cropElementImageFromDataUrl(
     width: cropWidth,
     height: cropHeight,
   };
+}
+
+/**
+ * Crops the element (plus padding) out of a full-screen screenshot and draws a
+ * highlight outline around the element itself.
+ */
+export async function cropElementImageFromDataUrl(
+  imageDataUrl: string,
+  bounds: AndroidViewBounds,
+  screenWidth: number,
+  screenHeight: number,
+  fileName: string,
+): Promise<CroppedElementImage | null> {
+  return cropMultiElementsImageFromDataUrl(
+    imageDataUrl,
+    [bounds],
+    screenWidth,
+    screenHeight,
+    fileName,
+  );
 }
 
 export async function cropElementFromDataUrl(

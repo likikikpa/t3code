@@ -13,17 +13,25 @@ import type {
   XmlLayoutNode,
 } from "./androidLayoutApi";
 import {
+  androidColorToCss,
   appendTextToComposerPrompt,
   buildComposeEntryAnnotation,
+  buildGradleErrorAnnotation,
   buildLiveViewAnnotation,
+  buildLogcatCrashAnnotation,
+  buildMultiLiveViewAnnotation,
   buildXmlNodeAnnotation,
+  extractResolveContext,
+  filterSystemUiTree,
   findNodeById,
   formatComposeEntryAiLink,
   formatLiveViewAiLink,
   formatXmlNodeAiLink,
   getNodeBreadcrumb,
   hitTestAndroidView,
+  hitTestAndroidViewsAll,
   joinWorkspacePath,
+  resolveAndroidResourceToken,
 } from "./androidLayout.logic";
 
 function bounds(left: number, top: number, right: number, bottom: number): AndroidViewBounds {
@@ -377,5 +385,149 @@ describe("Android component annotation builders", () => {
     );
     expect(annotation.elements[0]?.element.source?.functionName).toBe("HomeScreenPreview");
     expect(() => decodeContextRecord(previewAnnotationContextRecord(annotation))).not.toThrow();
+  });
+
+  it("builds a schema-valid multi-element live view annotation", () => {
+    const annotation = buildMultiLiveViewAnnotation({
+      items: [
+        { node: button, breadcrumb: getNodeBreadcrumb(root, button.id), matches: [match] },
+        { node: label, breadcrumb: getNodeBreadcrumb(root, label.id), matches: [] },
+      ],
+      focusedActivity: "com.example/.MainActivity",
+    });
+
+    expect(() => decodePayload(annotation)).not.toThrow();
+    expect(annotation.elements).toHaveLength(2);
+    expect(annotation.elements[0]?.element.selector).toBe("#1 Button#submit");
+    expect(annotation.elements[1]?.element.selector).toBe("#2 TextView");
+    expect(annotation.comment).toContain("Button#submit");
+    expect(annotation.comment).toContain("TextView");
+    expect(() => decodeContextRecord(previewAnnotationContextRecord(annotation))).not.toThrow();
+  });
+
+  it("builds a schema-valid logcat crash annotation", () => {
+    const annotation = buildLogcatCrashAnnotation({
+      packageName: "com.example.app",
+      crash: {
+        summary: "java.lang.NullPointerException: Attempt to invoke virtual method",
+        stackTrace:
+          "FATAL EXCEPTION: main\njava.lang.NullPointerException\n\tat com.example.MainActivity.onCreate(MainActivity.kt:42)",
+      },
+    });
+
+    expect(() => decodePayload(annotation)).not.toThrow();
+    expect(annotation.pageUrl).toBe("android://logcat/com.example.app");
+    expect(annotation.comment).toContain("Crash:");
+    expect(annotation.elements[0]?.element.htmlPreview).toContain("MainActivity.kt:42");
+    expect(() => decodeContextRecord(previewAnnotationContextRecord(annotation))).not.toThrow();
+  });
+
+  it("builds a schema-valid Gradle error annotation", () => {
+    const annotation = buildGradleErrorAnnotation({
+      task: ":app:installDebug",
+      exitCode: 1,
+      outputTail: "e: MainActivity.kt:12:5 Unresolved reference: foo",
+    });
+
+    expect(() => decodePayload(annotation)).not.toThrow();
+    expect(annotation.pageUrl).toBe("android://gradle/%3Aapp%3AinstallDebug");
+    expect(annotation.comment).toContain("Gradle failed");
+    expect(annotation.elements[0]?.element.htmlPreview).toContain("Unresolved reference: foo");
+    expect(() => decodeContextRecord(previewAnnotationContextRecord(annotation))).not.toThrow();
+  });
+});
+
+describe("hitTestAndroidViewsAll", () => {
+  it("returns all overlapping nodes ordered deepest and smallest first", () => {
+    const hits = hitTestAndroidViewsAll(root, 150, 220);
+    expect(hits.map((node) => node.id)).toEqual(["0.0.1", "0.0", "0"]);
+  });
+
+  it("orders smaller overlapping siblings ahead of larger ones at the same depth", () => {
+    const big = viewNode("a", "View", bounds(0, 0, 500, 500));
+    const small = viewNode("b", "View", bounds(100, 100, 200, 200));
+    const parent = viewNode("p", "FrameLayout", bounds(0, 0, 500, 500), {}, [big, small]);
+    expect(hitTestAndroidViewsAll(parent, 150, 150).map((node) => node.id)).toEqual([
+      "b",
+      "a",
+      "p",
+    ]);
+  });
+});
+
+describe("filterSystemUiTree", () => {
+  const statusBar = viewNode("sys", "FrameLayout", bounds(0, 0, 1080, 80), {
+    packageName: "com.android.systemui",
+  });
+  const appNode = viewNode("app", "FrameLayout", bounds(0, 80, 1080, 1920), {
+    packageName: "com.example",
+  });
+  const mixedRoot = viewNode("r", "FrameLayout", bounds(0, 0, 1080, 1920), {}, [
+    statusBar,
+    appNode,
+  ]);
+
+  it("prunes com.android.systemui subtrees when inspecting a regular app", () => {
+    const filtered = filterSystemUiTree(mixedRoot, "com.example");
+    expect(filtered?.children.map((node) => node.id)).toEqual(["app"]);
+  });
+
+  it("keeps systemui nodes when com.android.systemui itself is focused", () => {
+    const filtered = filterSystemUiTree(mixedRoot, "com.android.systemui");
+    expect(filtered?.children.map((node) => node.id)).toEqual(["sys", "app"]);
+  });
+});
+
+describe("extractResolveContext", () => {
+  it("collects non-framework ancestor IDs closest-first and nearby sibling texts", () => {
+    const target = viewNode("0.0.1", "Button", bounds(10, 10, 100, 50), {
+      text: "Submit",
+    });
+    const sibling = viewNode("0.0.0", "TextView", bounds(10, 0, 100, 10), {
+      text: "Sign in",
+    });
+    const card = viewNode(
+      "0.0",
+      "LinearLayout",
+      bounds(0, 0, 200, 200),
+      { shortId: "login_card", resourceId: "com.example:id/login_card" },
+      [sibling, target],
+    );
+    const androidContent = viewNode(
+      "0",
+      "FrameLayout",
+      bounds(0, 0, 400, 800),
+      { shortId: "content", resourceId: "android:id/content" },
+      [card],
+    );
+
+    const ctx = extractResolveContext(androidContent, target);
+    expect(ctx.ancestorIds).toEqual(["login_card"]);
+    expect(ctx.siblingTexts).toContain("Sign in");
+    expect(ctx.siblingTexts).not.toContain("Submit");
+  });
+});
+
+describe("resource and color resolution", () => {
+  const resources = {
+    strings: { app_name: "Demo App" },
+    colors: { brand_primary: "#FF336699" },
+    dimens: { spacing_md: "16dp" },
+  };
+
+  it("resolves @string, @color, and @dimen tokens with passthrough fallback", () => {
+    expect(resolveAndroidResourceToken("@string/app_name", resources)).toBe("Demo App");
+    expect(resolveAndroidResourceToken("@color/brand_primary", resources)).toBe("#FF336699");
+    expect(resolveAndroidResourceToken("@dimen/spacing_md", resources)).toBe("16dp");
+    expect(resolveAndroidResourceToken("@string/missing", resources)).toBe("@string/missing");
+    expect(resolveAndroidResourceToken("Literal", resources)).toBe("Literal");
+  });
+
+  it("converts Android hex formats (#RGB, #ARGB, #RRGGBB, #AARRGGBB) to CSS", () => {
+    expect(androidColorToCss("#abc")).toBe("#abc");
+    expect(androidColorToCss("#8abc")).toBe("#abc8");
+    expect(androidColorToCss("#112233")).toBe("#112233");
+    expect(androidColorToCss("#80112233")).toBe("#11223380");
+    expect(androidColorToCss("@color/unknown")).toBeUndefined();
   });
 });

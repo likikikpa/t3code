@@ -46,7 +46,7 @@ import {
 } from "./androidLayout.logic";
 import { AndroidComponentTree } from "./AndroidComponentTree";
 import { AndroidContextMenu, type AndroidContextMenuItem } from "./AndroidContextMenu";
-import { EmptyNotice, SectionCard } from "./AndroidInspectorParts";
+import { EmptyNotice, SectionCard, Segmented } from "./AndroidInspectorParts";
 import { AndroidXmlBlueprint } from "./AndroidXmlBlueprint";
 
 export interface AndroidProjectLayoutsProps {
@@ -252,6 +252,7 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [blueprintDevice, setBlueprintDevice] = useState<"phone" | "tablet">("phone");
 
   const loadedRootRef = useRef<string | null>(null);
 
@@ -477,6 +478,15 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
           <span className="min-w-0 flex-1 truncate font-mono text-xs" aria-label={gt`Layout path`}>
             {selection.path}
           </span>
+          <Segmented
+            ariaLabel={gt`Blueprint device width`}
+            value={blueprintDevice}
+            onChange={setBlueprintDevice}
+            options={[
+              { value: "phone", label: gt`Phone` },
+              { value: "tablet", label: gt`Tablet` },
+            ]}
+          />
           <Button
             size="icon-xs"
             variant="ghost"
@@ -508,6 +518,8 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
               <div className="min-w-0 @2xl:sticky @2xl:top-3">
                 <AndroidXmlBlueprint
                   root={doc.root}
+                  resources={doc.resources}
+                  frameWidthDp={blueprintDevice === "tablet" ? 600 : 360}
                   selectedId={selectedId}
                   hoveredId={hoveredId}
                   onSelect={(node) => setSelectedId(node.id)}

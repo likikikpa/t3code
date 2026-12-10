@@ -25,7 +25,14 @@ import {
 import { API_MAX_BODY_BYTES } from "../http.ts";
 import { KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
-import { captureAdbSnapshot, listAdbDevices, sendAdbInput } from "./adb.ts";
+import {
+  buildAndInstallAndroidApp,
+  captureAdbSnapshot,
+  listAdbDevices,
+  readAdbLogcat,
+  runAdbDeviceAction,
+  sendAdbInput,
+} from "./adb.ts";
 import {
   readAndroidLayout,
   resolveAndroidLayoutFile,
@@ -118,6 +125,7 @@ const writeWorkspace = [
   AuthFilesystemWriteScope,
 ];
 const cwd = Schema.NonEmptyString;
+const serialField = Schema.NonEmptyString;
 const optionalString = Schema.optionalKey(Schema.String);
 const optionalNumber = Schema.optionalKey(Schema.Number);
 const resolveBody = Schema.Struct({
@@ -125,12 +133,15 @@ const resolveBody = Schema.Struct({
   resourceId: optionalString,
   text: optionalString,
   contentDesc: optionalString,
+  hint: optionalString,
   className: optionalString,
   packageName: optionalString,
   activityName: optionalString,
+  ancestorIds: Schema.optionalKey(Schema.Array(Schema.String)),
+  siblingTexts: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const inputBody = Schema.Struct({
-  serial: Schema.NonEmptyString,
+  serial: serialField,
   action: Schema.Literals(["tap", "swipe", "key", "text"]),
   x: optionalNumber,
   y: optionalNumber,
@@ -139,6 +150,32 @@ const inputBody = Schema.Struct({
   durationMs: optionalNumber,
   keycode: Schema.optionalKey(Schema.Union([Schema.String, Schema.Number])),
   text: optionalString,
+});
+const deviceActionBody = Schema.Struct({
+  serial: serialField,
+  action: Schema.Literals([
+    "dark-mode",
+    "light-mode",
+    "font-scale",
+    "rotate-portrait",
+    "rotate-landscape",
+    "rotate-auto",
+    "relaunch",
+  ]),
+  value: optionalNumber,
+  packageName: optionalString,
+});
+const logcatQuery = Schema.Struct({
+  serial: serialField,
+  packageName: optionalString,
+  level: Schema.optionalKey(Schema.Literals(["E", "W", "I", "D"])),
+  limit: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[+-]?\d+$/))),
+});
+const buildInstallBody = Schema.Struct({
+  cwd,
+  serial: serialField,
+  task: optionalString,
+  packageName: optionalString,
 });
 const xmlQuery = Schema.Struct({ cwd, path: Schema.NonEmptyString });
 const attributeBody = Schema.Struct({
@@ -189,10 +226,47 @@ export const layer = Layer.mergeAll(
     "snapshot",
     readDevice,
     Effect.gen(function* () {
-      const { serial } = yield* HttpServerRequest.schemaSearchParams(
-        Schema.Struct({ serial: Schema.NonEmptyString }),
+      const { serial, includeHierarchy } = yield* HttpServerRequest.schemaSearchParams(
+        Schema.Struct({ serial: serialField, includeHierarchy: optionalString }),
       );
-      return yield* run((signal) => captureAdbSnapshot(serial, signal));
+      return yield* run((signal) =>
+        captureAdbSnapshot(
+          serial,
+          signal,
+          includeHierarchy !== "false" && includeHierarchy !== "0",
+        ),
+      );
+    }),
+  ),
+  route(
+    "POST",
+    "device-action",
+    operateDevice,
+    Effect.gen(function* () {
+      const input = yield* HttpServerRequest.schemaBodyJson(deviceActionBody);
+      return yield* run((signal) => runAdbDeviceAction(input, signal));
+    }),
+  ),
+  route(
+    "GET",
+    "logcat",
+    readDevice,
+    Effect.gen(function* () {
+      const input = yield* HttpServerRequest.schemaSearchParams(logcatQuery);
+      return yield* run((signal) => readAdbLogcat(input, signal));
+    }),
+  ),
+  route(
+    "POST",
+    "build-install",
+    writeWorkspace,
+    Effect.gen(function* () {
+      const input = yield* HttpServerRequest.schemaBodyJson(buildInstallBody);
+      yield* workspaceAccess(input.cwd);
+      return yield* withWorkspaceLease(
+        input.cwd,
+        run((signal) => buildAndInstallAndroidApp(input, signal)),
+      );
     }),
   ),
   route(
@@ -234,7 +308,7 @@ export const layer = Layer.mergeAll(
     Effect.gen(function* () {
       const input = yield* HttpServerRequest.schemaSearchParams(xmlQuery);
       const absolutePath = yield* openLayout(input);
-      return yield* run(() => readAndroidLayout(input.path, absolutePath));
+      return yield* run(() => readAndroidLayout(input.path, absolutePath, input.cwd));
     }),
     500,
   ),

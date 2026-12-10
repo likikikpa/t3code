@@ -498,6 +498,7 @@ function ComposerPreviewAnnotationDetails({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const actions = use(ComposerContextActionsContext);
   const summary = previewAnnotationTooltip(annotation, m);
   const screenshotUrl = annotation.screenshot?.dataUrl || screenshot?.previewUrl;
   const isAndroid = annotation.pageUrl.startsWith("android://");
@@ -521,8 +522,9 @@ function ComposerPreviewAnnotationDetails({
           <div className="mt-2 space-y-2 border-t border-border/60 pt-2">
             {annotation.elements.map(({ id, element }) => {
               const source = element.source;
-              const sourceLabel = source?.fileName
-                ? `${source.fileName}${source.lineNumber === null ? "" : `:${source.lineNumber}`}`
+              const sourceFile = source?.fileName ?? null;
+              const sourceLabel = sourceFile
+                ? `${sourceFile}${source?.lineNumber === null || source?.lineNumber === undefined ? "" : `:${source.lineNumber}`}`
                 : null;
               return (
                 <div key={id} className="min-w-0">
@@ -530,8 +532,16 @@ function ComposerPreviewAnnotationDetails({
                     <code className="truncate text-foreground">
                       {element.selector || `<${element.tagName}>`}
                     </code>
-                    {sourceLabel ? (
-                      <span className="ml-auto shrink-0 text-secondary-label">{sourceLabel}</span>
+                    {sourceFile && sourceLabel ? (
+                      <button
+                        type="button"
+                        className="ml-auto shrink-0 cursor-pointer truncate font-mono text-info hover:underline"
+                        onClick={() =>
+                          actions.openMention(sourceFile, source?.lineNumber ?? undefined)
+                        }
+                      >
+                        {sourceLabel}
+                      </button>
                     ) : null}
                   </div>
                   {element.htmlPreview.trim() ? (

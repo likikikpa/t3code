@@ -3,12 +3,20 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import {
+  buildAndInstallAndroidApp,
+  captureAdbSnapshot,
+  readAdbLogcat,
+  runAdbDeviceAction,
+} from "./adb.ts";
 import {
   extractComposeEntries,
   parseAdbDevicesOutput,
   parseFocusedActivityOutput,
+  parseLogcatOutput,
   parseUiAutomatorXml,
   parseWorkspaceXmlLayout,
   updateXmlNodeAttribute,
@@ -61,6 +69,45 @@ describe("ADB output", () => {
       packageName: null,
       activityName: null,
     });
+  });
+
+  it("parses threadtime and groups separate crashes when the app has no running PID", () => {
+    const output = [
+      "--------- beginning of crash",
+      "12-10 14:15:16.123  800  800 E AndroidRuntime: FATAL EXCEPTION: main",
+      "12-10 14:15:16.124  800  800 E AndroidRuntime: Process: io.demo, PID: 800",
+      "12-10 14:15:16.125  800  800 E AndroidRuntime: java.lang.RuntimeException: Could not start",
+      "12-10 14:15:16.126  999  999 E OtherTag: unrelated",
+      "12-10 14:15:16.127  800  800 E AndroidRuntime:     at io.demo.Main.run(Main.kt:9)",
+      "12-10 14:15:16.128  800  800 E AndroidRuntime: Caused by: java.lang.IllegalStateException",
+      "12-10 14:15:16.129  801  801 F DEBUG   : *** *** *** ***",
+      "12-10 14:15:16.130  801  801 F DEBUG   :     #00 pc 000000000001",
+      "12-10 14:15:16.131  999  999 W ActivityManager: Restarting io.demo",
+    ].join("\r\n");
+    const result = parseLogcatOutput(output, null, "io.demo");
+    expect(result.pid).toBeNull();
+    expect(result.entries).toHaveLength(8);
+    expect(result.entries[0]).toEqual({
+      timestamp: "12-10 14:15:16.123",
+      pid: "800",
+      level: "E",
+      tag: "AndroidRuntime",
+      message: "FATAL EXCEPTION: main",
+    });
+    expect(result.crashes).toEqual([
+      {
+        summary: "FATAL EXCEPTION: main",
+        stackTrace: [
+          "FATAL EXCEPTION: main",
+          "Process: io.demo, PID: 800",
+          "java.lang.RuntimeException: Could not start",
+          "    at io.demo.Main.run(Main.kt:9)",
+          "Caused by: java.lang.IllegalStateException",
+        ].join("\n"),
+      },
+      { summary: "*** *** *** ***", stackTrace: "*** *** *** ***\n    #00 pc 000000000001" },
+    ]);
+    expect(parseLogcatOutput(output, "800", "io.demo").entries).toHaveLength(9);
   });
 });
 
@@ -357,7 +404,8 @@ describe("Android workspaces", () => {
             kind: "strings-xml",
             startLine: 2,
             symbol: "title",
-            confidence: "medium",
+            confidence: "low",
+            score: 35,
           }),
           expect.objectContaining({
             kind: "xml-text",
@@ -444,3 +492,452 @@ describe("Android workspaces", () => {
     });
   });
 });
+
+describe("Android source ranking", () => {
+  it("ranks XML and Compose resource usages above string definitions and non-UI literals", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write(
+        "res/values/strings_labels.xml",
+        '<resources><string name="save">Save</string></resources>',
+      );
+      await write(
+        "res/values-fr/strings.xml",
+        '<resources><string name="save">Save</string></resources>',
+      );
+      await write("res/layout/screen.xml", '<Button android:text="@string/save" />');
+      await write("Screen.kt", "@Composable fun Screen() { Text(stringResource(R.string.save)) }");
+      await write("Logger.kt", 'val log = "Save"');
+      const matches = await resolveViewToSource({
+        cwd,
+        text: "Save",
+        className: "android.widget.Button",
+      });
+      expect(matches.map(({ relativePath, kind, score }) => [relativePath, kind, score])).toEqual([
+        ["res/layout/screen.xml", "xml-text", 80],
+        ["Screen.kt", "compose-text", 68],
+        ["res/values/strings_labels.xml", "strings-xml", 35],
+        ["Logger.kt", "compose-text", 28],
+      ]);
+    });
+  });
+
+  it("finds the focused activity and boosts referenced layouts and called Compose screens by 25", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write(
+        "src/main/legacy/Host.java",
+        "package legacy; class Host { int screen = R.layout.wrong; }",
+      );
+      await write(
+        "src/main/demo/Host.kt",
+        [
+          "package demo",
+          "class Host {",
+          "  val legacy = R.layout.direct",
+          "  val binding: ZCurrentBinding",
+          "  fun create() { setContent { ZScreen() } }",
+          "}",
+        ].join("\n"),
+      );
+      for (const name of ["direct", "wrong", "z_current"]) {
+        await write(`res/layout/${name}.xml`, '<Button android:text="Save" />');
+      }
+      await write("AScreen.kt", '@Composable fun AScreen() { Text("Save") }');
+      await write("ZScreen.kt", '@Composable fun ZScreen() { Text("Save") }');
+      const matches = await resolveViewToSource({
+        cwd,
+        text: "Save",
+        activityName: ".Host",
+        packageName: "demo",
+      });
+      expect(matches.map(({ relativePath, score }) => [relativePath, score])).toEqual([
+        ["res/layout/direct.xml", 95],
+        ["res/layout/z_current.xml", 95],
+        ["ZScreen.kt", 93],
+        ["res/layout/wrong.xml", 70],
+        ["AScreen.kt", 68],
+        ["src/main/demo/Host.kt", 45],
+      ]);
+    });
+  });
+
+  it("distinguishes ID declarations and references and downgrades test sources", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write("src/main/res/layout/declared.xml", '<View android:id="@+id/title" />');
+      await write("src/main/res/layout/reference.xml", '<View android:id="@id/title" />');
+      await write("src/main/References.kt", "val id = R.id.title");
+      await write("src/commonTest/res/layout/a.xml", '<View android:id="@+id/title" />');
+      await write(
+        "src/main/AScreenSpec.kt",
+        '@Composable fun ScreenTest() { Modifier.testTag("title"); Text("Save") }',
+      );
+      await write("src/main/ZScreen.kt", '@Composable fun Screen() { Modifier.testTag("title") }');
+      const matches = await resolveViewToSource({
+        cwd,
+        resourceId: "io.demo:id/title",
+        text: "Save",
+      });
+      expect(matches.map(({ kind, confidence, score }) => [kind, confidence, score])).toEqual([
+        ["xml-id", "high", 100],
+        ["compose-tag", "high", 100],
+        ["xml-id", "medium", 75],
+        ["kotlin-id", "medium", 72],
+        ["xml-id", "medium", 55],
+        ["compose-tag", "medium", 55],
+        ["compose-text", "low", 23],
+      ]);
+    });
+  });
+
+  it("ignores system IDs and matches framework classes only when there is independent evidence", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write("res/layout/a.xml", '<TextView android:id="@+id/title" />');
+      await write("res/layout/b.xml", "<io.demo.Caption />");
+      await write("TextView.kt", "class TextView { val id = R.id.title }");
+      for (const resourceId of ["", "android:id/title", "com.android.systemui:id/title"]) {
+        expect(
+          await resolveViewToSource({ cwd, resourceId, className: "android.widget.TextView" }),
+        ).toEqual([]);
+      }
+      expect(await resolveViewToSource({ cwd, className: "io.demo.Caption" })).toMatchObject([
+        { relativePath: "res/layout/b.xml", confidence: "low" },
+      ]);
+      expect(await resolveViewToSource({ cwd, resourceId: "io.demo:id/title" })).toMatchObject([
+        { relativePath: "res/layout/a.xml", kind: "xml-id" },
+        { relativePath: "TextView.kt", kind: "kotlin-id" },
+      ]);
+    });
+  });
+
+  it("uses hints, case-insensitive labels, localized plurals and arrays, and format strings", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write("res/layout/a.xml", '<EditText android:hint="@string/search" />');
+      await write("res/layout/b.xml", '<EditText android:hint="SEARCH" />');
+      await write(
+        "res/values/strings.xml",
+        '<resources><string name="search">Search</string></resources>',
+      );
+      await write(
+        "res/values-fr/strings_catalog.xml",
+        [
+          "<resources>",
+          '  <string name="welcome">Bonjour %1$s !</string>',
+          '  <plurals name="items"><item quantity="other">%d articles</item></plurals>',
+          '  <string-array name="totals"><item>Total %.2f</item></string-array>',
+          '  <string name="weak">{} %s</string>',
+          "</resources>",
+        ].join("\n"),
+      );
+      await write(
+        "Catalogue.kt",
+        "@Composable fun Catalogue() { use(R.string.welcome, R.plurals.items, R.array.totals) }",
+      );
+      const hints = await resolveViewToSource({
+        cwd,
+        hint: "SEARCH",
+        className: "android.widget.EditText",
+      });
+      expect(hints).toMatchObject([
+        { relativePath: "res/layout/b.xml", score: 80 },
+        { relativePath: "res/layout/a.xml", score: 75 },
+        { kind: "strings-xml", score: 30 },
+      ]);
+      for (const [text, symbol] of [
+        ["Bonjour Ada !", "welcome"],
+        ["3 articles", "items"],
+        ["Total 3.50", "totals"],
+      ] as const) {
+        expect(await resolveViewToSource({ cwd, text })).toMatchObject([
+          { kind: "compose-text", score: 60, symbol },
+          { kind: "strings-xml", score: 27, symbol },
+        ]);
+      }
+      expect(await resolveViewToSource({ cwd, text: "{} uncertain" })).toEqual([]);
+    });
+  });
+
+  it("resolves Kotlin templates and testTag string constants and ignores commented code", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write(
+        "Screen.kt",
+        [
+          'const val SubmitTag = "submit_button"',
+          'private val CancelTag: String = "cancel_button"',
+          "@Composable fun Screen() {",
+          "  Modifier.testTag(tag = SubmitTag)",
+          "  Modifier.testTag(CancelTag)",
+          '  // Modifier.testTag("comment_only")',
+          '  Text("For ${customer.name}: $count items")',
+          '  Text("Hi $name")',
+          '  Text("Price: \\$amount")',
+          "}",
+        ].join("\n"),
+      );
+      for (const [resourceId, startLine] of [
+        ["submit_button", 4],
+        ["cancel_button", 5],
+      ] as const) {
+        expect(await resolveViewToSource({ cwd, resourceId })).toMatchObject([
+          { kind: "compose-tag", score: 100, startLine },
+        ]);
+      }
+      expect(await resolveViewToSource({ cwd, resourceId: "comment_only" })).toEqual([]);
+      expect(await resolveViewToSource({ cwd, text: "For Ada: 4 items" })).toMatchObject([
+        { kind: "compose-text", score: 60, startLine: 7 },
+      ]);
+      expect(await resolveViewToSource({ cwd, text: "FOR ADA: 4 ITEMS" })).toMatchObject([
+        { kind: "compose-text", score: 55, startLine: 7 },
+      ]);
+      expect(await resolveViewToSource({ cwd, text: "Hi Ada" })).toEqual([]);
+      expect(await resolveViewToSource({ cwd, text: "Price: $5" })).toEqual([]);
+    });
+  });
+
+  it("boosts matching ancestors and sibling labels in both XML and Kotlin up to their caps", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write("res/layout/a.xml", '<Button android:id="@+id/title" />');
+      await write(
+        "res/layout/z.xml",
+        [
+          '<LinearLayout android:id="@+id/card_list">',
+          '  <LinearLayout android:id="@+id/card_header">',
+          '    <LinearLayout android:id="@+id/card_body">',
+          '      <Button android:id="@+id/title" />',
+          '      <TextView android:text="@string/first" />',
+          '      <TextView android:text="Second" />',
+          '      <TextView android:text="Third" />',
+          '      <TextView android:text="Fourth" />',
+          "    </LinearLayout>",
+          "  </LinearLayout>",
+          "</LinearLayout>",
+        ].join("\n"),
+      );
+      await write(
+        "res/values/strings.xml",
+        '<resources><string name="first">First</string></resources>',
+      );
+      await write(
+        "ZScreen.kt",
+        [
+          "@Composable fun Screen() {",
+          '  use(R.id.card_list, binding.cardHeader, Modifier.testTag("card_body"))',
+          '  Modifier.testTag("title")',
+          '  Text(stringResource(R.string.first)); Text("Second"); Text("Third"); Text("Fourth")',
+          "}",
+        ].join("\n"),
+      );
+      const context = {
+        cwd,
+        ancestorIds: ["io.demo:id/card_body", "card_header", "card_list", "android:id/title"],
+        siblingTexts: ["@string/first", "SECOND", "Third", "Fourth"],
+      };
+      const direct = await resolveViewToSource({ ...context, resourceId: "io.demo:id/title" });
+      expect(direct.map(({ relativePath, score }) => [relativePath, score])).toEqual([
+        ["res/layout/z.xml", 154],
+        ["ZScreen.kt", 154],
+        ["res/layout/a.xml", 100],
+      ]);
+      expect(direct.every(({ reason }) => reason === undefined)).toBe(true);
+      const fallback = await resolveViewToSource({ ...context, text: "A dynamic label" });
+      expect(fallback).toMatchObject([
+        {
+          relativePath: "res/layout/z.xml",
+          startLine: 3,
+          confidence: "medium",
+          reason: "ancestor #card_body",
+        },
+        { relativePath: "ZScreen.kt", confidence: "low", reason: "screen context" },
+      ]);
+      expect(await resolveViewToSource({ cwd, siblingTexts: ["FIRST", "Second"] })).toMatchObject([
+        { relativePath: "res/layout/z.xml", confidence: "low", reason: "screen context" },
+        { relativePath: "ZScreen.kt", confidence: "low", reason: "screen context" },
+      ]);
+    });
+  });
+
+  it("requires two distinct source strings for sibling-only context", async () => {
+    await withWorkspace(async (cwd, write) => {
+      await write("Repeated.kt", '@Composable fun Screen() { Text("Result: $value") }');
+      expect(
+        await resolveViewToSource({ cwd, siblingTexts: ["Result: yes", "Result: no"] }),
+      ).toEqual([]);
+    });
+  });
+
+  it("populates resource tokens on read and edit, with default qualifiers and safe one-hop aliases", async () => {
+    await withWorkspace(async (cwd, write) => {
+      const relativePath = "res/layout/screen.xml";
+      await write(relativePath, '<TextView android:text="@string/title" />');
+      await write(
+        "res/values/strings.xml",
+        '<resources><string name="title">A &amp; B</string><string name="heading">@string/title</string><string name="chain">@string/heading</string><string name="loop">@string/loop</string></resources>',
+      );
+      await write(
+        "res/values-fr/strings_extra.xml",
+        '<resources><string name="title">Autre</string><string name="localized">Bonjour</string></resources>',
+      );
+      await write(
+        "res/values/colors.xml",
+        '<resources><color name="accent">#ABCDEF</color><item type="color" name="text">@color/accent</item></resources>',
+      );
+      await write(
+        "res/values/dimens_spacing.xml",
+        '<resources><dimen name="gap">8dp</dimen></resources>',
+      );
+      await write(
+        "res/values-land/dimens.xml",
+        '<resources><dimen name="gap">12dp</dimen><dimen name="offset">@dimen/gap</dimen></resources>',
+      );
+      const absolutePath = await resolveAndroidLayoutFile(cwd, relativePath);
+      const resources = {
+        strings: {
+          title: "A & B",
+          heading: "A & B",
+          chain: "@string/heading",
+          loop: "@string/loop",
+          localized: "Bonjour",
+        },
+        colors: { accent: "#ABCDEF", text: "#ABCDEF" },
+        dimens: { gap: "8dp", offset: "8dp" },
+      };
+      expect((await readAndroidLayout(relativePath, absolutePath, cwd)).resources).toEqual(
+        resources,
+      );
+      const edited = await updateAndroidLayoutAttribute({
+        cwd,
+        relativePath,
+        absolutePath,
+        startLine: 1,
+        endLine: 1,
+        name: "android:padding",
+        value: "@dimen/gap",
+      });
+      expect(edited.resources).toEqual(resources);
+      expect(edited.root?.attributes["android:padding"]).toBe("@dimen/gap");
+    });
+  });
+});
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "Android device and build commands",
+  () => {
+    it("captures a fast snapshot, runs allowlisted controls, filters logcat, and builds with a selected serial", async () => {
+      await withWorkspace(async (cwd, write) => {
+        const callsPath = NodePath.join(cwd, "adb-calls.jsonl");
+        await write(
+          "platform-tools/adb",
+          [
+            "#!/usr/bin/env node",
+            'const fs = require("node:fs")',
+            "const args = process.argv.slice(2)",
+            `fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + "\\n")`,
+            'if (args[3] === "screencap") process.stdout.write(Buffer.from("89504e470d0a1a0a0000000d494844520000014000000280", "hex"))',
+            'if (args[3] === "dumpsys") console.log("mCurrentFocus=Window{abc u0 io.demo/.MainActivity}")',
+            'if (args[3] === "uiautomator") console.log("<hierarchy rotation=\\"1\\"><node/></hierarchy>")',
+            'if (args[3] === "pidof" && args[5] === "io.demo") console.log("456")',
+            'if (args[3] === "pidof" && args[5] !== "io.demo") process.exitCode = 1',
+            'if (args[2] === "logcat") console.log("12-10 14:15:16.123 456 456 E AndroidRuntime: FATAL EXCEPTION: main\\n12-10 14:15:16.124 12 12 W Other: unrelated")',
+          ].join("\n"),
+        );
+        await write(
+          "gradlew",
+          [
+            "#!/bin/sh",
+            'i=1; while [ "$i" -le 84 ]; do printf "%s %s %s\\n" "$i" "$ANDROID_SERIAL" "$1"; i=$((i+1)); done',
+          ].join("\n"),
+        );
+        await NodeFSP.chmod(NodePath.join(cwd, "platform-tools/adb"), 0o755);
+        await NodeFSP.chmod(NodePath.join(cwd, "gradlew"), 0o755);
+        vi.stubEnv("ANDROID_HOME", cwd);
+        const serial = "emulator-5554";
+        try {
+          const fast = await captureAdbSnapshot(serial, undefined, false);
+          expect(fast).toMatchObject({
+            width: 320,
+            height: 640,
+            focusedActivity: ".MainActivity",
+            focusedPackage: "io.demo",
+            root: null,
+            nodeCount: 0,
+            hierarchyError: null,
+            screenshotDataUrl: expect.stringMatching(/^data:image\/png;base64,/),
+          });
+          expect(await NodeFSP.readFile(callsPath, "utf8")).not.toContain("uiautomator");
+          expect(await captureAdbSnapshot(serial)).toMatchObject({ rotation: 1, nodeCount: 1 });
+          await runAdbDeviceAction({ serial, action: "dark-mode" });
+          await runAdbDeviceAction({ serial, action: "light-mode" });
+          await runAdbDeviceAction({ serial, action: "rotate-landscape" });
+          await runAdbDeviceAction({ serial, action: "rotate-portrait" });
+          await runAdbDeviceAction({ serial, action: "rotate-auto" });
+          await runAdbDeviceAction({ serial, action: "font-scale", value: 1.25 });
+          await expect(
+            runAdbDeviceAction({ serial, action: "font-scale", value: Infinity }),
+          ).rejects.toThrow("Font scale");
+          await expect(
+            runAdbDeviceAction({ serial, action: "relaunch", packageName: "io.demo;ls" }),
+          ).rejects.toThrow("package name");
+          await expect(runAdbDeviceAction({ serial: "-bad", action: "dark-mode" })).rejects.toThrow(
+            "serial",
+          );
+          const running = await readAdbLogcat({
+            serial,
+            packageName: "io.demo",
+            level: "W",
+            limit: "400",
+          });
+          expect(running.pid).toBe("456");
+          const stopped = await readAdbLogcat({ serial, packageName: "io.stopped", limit: 0 });
+          expect(stopped).toMatchObject({ pid: null, entries: [{ tag: "AndroidRuntime" }] });
+          await expect(
+            buildAndInstallAndroidApp({ cwd, serial, task: "not a task" }),
+          ).rejects.toThrow("Gradle task");
+          const built = await buildAndInstallAndroidApp({
+            cwd,
+            serial,
+            task: ":app:installDebug",
+            packageName: "io.demo",
+          });
+          expect(built).toMatchObject({
+            ok: true,
+            task: ":app:installDebug",
+            exitCode: 0,
+            launched: true,
+          });
+          expect(built.outputTail.split("\n")).toHaveLength(80);
+          expect(built.outputTail).toMatch(/^5 emulator-5554 :app:installDebug\n/);
+          expect(built.outputTail).toMatch(/\n84 emulator-5554 :app:installDebug$/);
+          await write("gradlew", '#!/bin/sh\nprintf "Build failed\\n" >&2\nexit 7\n');
+          expect(
+            await buildAndInstallAndroidApp({ cwd, serial, packageName: "io.demo" }),
+          ).toMatchObject({
+            ok: false,
+            task: "installDebug",
+            exitCode: 7,
+            launched: false,
+            outputTail: "Build failed",
+          });
+          const calls = (await NodeFSP.readFile(callsPath, "utf8"))
+            .trimEnd()
+            .split("\n")
+            .map((line) => (JSON.parse(line) as string[]).slice(2));
+          expect(calls).toEqual(
+            expect.arrayContaining([
+              ["shell", "cmd", "uimode", "night", "yes"],
+              ["shell", "cmd", "uimode", "night", "no"],
+              ["shell", "settings", "put", "system", "accelerometer_rotation", "0"],
+              ["shell", "settings", "put", "system", "accelerometer_rotation", "1"],
+              ["shell", "settings", "put", "system", "user_rotation", "1"],
+              ["shell", "settings", "put", "system", "user_rotation", "0"],
+              ["shell", "settings", "put", "system", "font_scale", "1.25"],
+              ["logcat", "-d", "-v", "threadtime", "-t", "300", "--pid=456", "*:W"],
+              ["logcat", "-d", "-v", "threadtime", "-t", "1", "*:E"],
+              ["shell", "monkey", "-p", "io.demo", "-c", "android.intent.category.LAUNCHER", "1"],
+            ]),
+          );
+          expect(calls.filter((args) => args[1] === "monkey")).toHaveLength(1);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      });
+    });
+  },
+);

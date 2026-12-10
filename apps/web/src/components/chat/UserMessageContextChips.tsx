@@ -211,8 +211,9 @@ function UserMessagePreviewAnnotationDetails(props: {
           <div className="mt-2 space-y-2 border-t border-border/60 pt-2">
             {visibleElements.map((element) => {
               const source = element.source;
-              const sourceLabel = source?.fileName
-                ? `${source.fileName}${source.lineNumber === null ? "" : `:${source.lineNumber}`}`
+              const sourceFile = source?.fileName ?? null;
+              const sourceLabel = sourceFile
+                ? `${sourceFile}${source?.lineNumber === null || source?.lineNumber === undefined ? "" : `:${source.lineNumber}`}`
                 : null;
               return (
                 <div
@@ -223,8 +224,28 @@ function UserMessagePreviewAnnotationDetails(props: {
                     <code className="truncate text-message-foreground">
                       {element.selector || `<${element.tagName}>`}
                     </code>
-                    {sourceLabel ? (
-                      <span className="ml-auto shrink-0 text-secondary-label">{sourceLabel}</span>
+                    {sourceFile && sourceLabel ? (
+                      ctx.threadRef ? (
+                        <button
+                          type="button"
+                          className="ml-auto shrink-0 cursor-pointer truncate font-mono text-info hover:underline"
+                          onClick={() => {
+                            if (ctx.threadRef) {
+                              useRightPanelStore
+                                .getState()
+                                .openFile(
+                                  ctx.threadRef,
+                                  sourceFile,
+                                  source?.lineNumber ?? undefined,
+                                );
+                            }
+                          }}
+                        >
+                          {sourceLabel}
+                        </button>
+                      ) : (
+                        <span className="ml-auto shrink-0 text-secondary-label">{sourceLabel}</span>
+                      )
                     ) : null}
                   </div>
                   {element.htmlPreview?.trim() ? (

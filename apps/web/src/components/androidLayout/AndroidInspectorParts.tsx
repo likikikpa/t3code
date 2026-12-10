@@ -182,6 +182,7 @@ export function MatchList(props: {
             </span>
             <span className="flex items-center gap-1.5 text-3xs text-muted-foreground">
               <span className="shrink-0">{match.kind}</span>
+              {match.reason ? <span className="shrink-0">· {match.reason}</span> : null}
               {match.symbol ? (
                 <span className="min-w-0 truncate font-mono">{match.symbol}</span>
               ) : null}

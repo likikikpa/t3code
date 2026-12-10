@@ -1,6 +1,8 @@
 import {
   AndroidLayoutRequestError,
   type AndroidDeviceSummary,
+  type AndroidLogcat,
+  type AndroidLogEntry,
   type AndroidViewBounds,
   type AndroidViewNode,
   type ComposeEntry,
@@ -28,6 +30,7 @@ export function decodeXmlEntities(value: string): string {
 }
 
 export function androidShortId(id: string): string {
+  if (id.startsWith("android:id/") || id.startsWith("com.android.systemui:id/")) return "";
   return id.slice(id.lastIndexOf("/") + 1);
 }
 
@@ -57,6 +60,47 @@ export function parseAdbDevicesOutput(stdout: string): AndroidDeviceSummary[] {
     });
   }
   return devices;
+}
+
+export function parseLogcatOutput(stdout: string, pid: string | null = null, packageName?: string) {
+  const result: AndroidLogcat = { pid, entries: [], crashes: [] };
+  const active = new Map<string, { summary: string; lines: string[]; tag: string }>();
+  const blocks: Array<{ summary: string; lines: string[] }> = [];
+  const crashTags = new Set(["AndroidRuntime", "FATAL", "DEBUG"]);
+  for (const line of stdout.split(/\r?\n/)) {
+    const row =
+      /^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+)\s+(\d+)\s+\d+\s+([VDIWEFAS])\s+([^:]+?)\s*: ?(.*)$/.exec(
+        line,
+      );
+    if (!row) continue;
+    const [, timestamp = "", processId = "", level = "", tag = "", message = ""] = row;
+    const entry: AndroidLogEntry = { timestamp, pid: processId, level, tag, message };
+    const crashTag = crashTags.has(tag);
+    const keepEntry =
+      pid !== null ||
+      !packageName ||
+      crashTag ||
+      message.includes(packageName) ||
+      tag.includes(packageName);
+    if (keepEntry) result.entries.push(entry);
+
+    let block = active.get(entry.pid);
+    const detail = message.trim();
+    const startsCrash = /^(?:FATAL EXCEPTION\b|Fatal signal\b|\*\*\* \*\*\*)/i.test(detail);
+    const frame = /^(?:at\s|Caused by:|Suppressed:|\.{3}\s+\d+\s+more|#\d+\s+pc\b)/.test(detail);
+    if (
+      (startsCrash && keepEntry) ||
+      (!block && detail && (tag === "FATAL" || (tag === "AndroidRuntime" && /[EF]/.test(level))))
+    ) {
+      block = { summary: detail || tag, lines: [], tag };
+      active.set(entry.pid, block);
+      blocks.push(block);
+    }
+    if (block && (tag === block.tag || frame)) block.lines.push(message);
+    else active.delete(entry.pid);
+  }
+  result.crashes = blocks.map(({ summary, lines }) => ({ summary, stackTrace: lines.join("\n") }));
+  return result;
 }
 
 interface XmlElement {
@@ -517,20 +561,58 @@ export function extractComposeEntries(
   return entries;
 }
 
-export function parseAndroidStringResources(content: string) {
+export interface AndroidResourceValue {
+  type: "string" | "plurals" | "array" | "color" | "dimen";
+  name: string;
+  value: string;
+  startLine: number;
+  endLine: number;
+}
+
+export function parseAndroidResourceValues(content: string): AndroidResourceValue[] {
   const root = parseXmlElements(content);
+  if (root?.tag !== "resources") return [];
   const lineAt = sourceLineLookup(content);
-  return (root?.children ?? []).flatMap((element) => {
-    if (element.tag !== "string") return [];
-    const name = attributesFor(element).name;
-    if (!name) return [];
-    const raw = content.slice(element.start + element.openingTag.length, element.end);
-    const value = decodeXmlEntities(raw.replace(/<!--[\s\S]*?-->|<[^>]+>/g, ""))
-      .trim()
-      .replace(/^"|"$/g, "")
-      .replace(/\\(n|t|'|"|@|\?)/g, (_, escaped: string) =>
-        escaped === "n" ? "\n" : escaped === "t" ? "\t" : escaped,
-      );
-    return [{ name, value, startLine: lineAt(element.start), endLine: lineAt(element.end - 1) }];
-  });
+  const resources: AndroidResourceValue[] = [];
+  for (const element of root.children) {
+    const attributes = attributesFor(element);
+    const type = element.tag === "item" ? attributes.type : element.tag;
+    const { name } = attributes;
+    if (!name) continue;
+    const resourceType = type === "string-array" ? "array" : type;
+    if (
+      resourceType !== "string" &&
+      resourceType !== "plurals" &&
+      resourceType !== "array" &&
+      resourceType !== "color" &&
+      resourceType !== "dimen"
+    )
+      continue;
+    const items =
+      resourceType === "plurals" || resourceType === "array"
+        ? element.children.filter((item) => item.tag === "item")
+        : [element];
+    for (const item of items) {
+      const raw = content.slice(item.start + item.openingTag.length, item.end);
+      const value = raw
+        .replace(
+          /<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->|<\/?[\w:.-]+(?:"[^"]*"|'[^']*'|[^<>"'])*>|[^<]+|</g,
+          (token, cdata: string | undefined) =>
+            cdata ?? (token.startsWith("<") ? "" : decodeXmlEntities(token)),
+        )
+        .trim()
+        .replace(/^"|"$/g, "")
+        .replace(/\\(n|t|'|"|\\|@|\?)/g, (_, escaped: string) =>
+          escaped === "n" ? "\n" : escaped === "t" ? "\t" : escaped,
+        );
+      resources.push({
+        type: resourceType,
+        name,
+        value,
+        startLine: lineAt(item.start),
+        endLine: lineAt(item.end - 1),
+      });
+    }
+  }
+  return resources;
 }

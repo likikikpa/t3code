@@ -69,6 +69,8 @@ export interface AndroidSourceMatch {
     | "compose-text"
     | "activity";
   confidence: "high" | "medium" | "low";
+  score?: number;
+  reason?: string;
   symbol: string;
   snippet: string;
 }
@@ -86,11 +88,34 @@ export interface XmlLayoutNode {
   children: XmlLayoutNode[];
 }
 
+export interface AndroidXmlResources {
+  strings: Record<string, string>;
+  colors: Record<string, string>;
+  dimens: Record<string, string>;
+}
+
 export interface XmlLayoutDocument {
   relativePath: string;
   absolutePath: string;
   root: XmlLayoutNode | null;
   lineCount: number;
+  resources?: AndroidXmlResources;
+}
+
+export type AndroidLogLevel = "E" | "W" | "I" | "D";
+
+export interface AndroidLogEntry {
+  timestamp: string;
+  pid: string;
+  level: string;
+  tag: string;
+  message: string;
+}
+
+export interface AndroidLogcat {
+  pid: string | null;
+  entries: AndroidLogEntry[];
+  crashes: Array<{ summary: string; stackTrace: string }>;
 }
 
 export interface ComposeEntry {
