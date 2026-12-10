@@ -1,7 +1,12 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
-import { useComposerDraftStore, type DraftId } from "../../composerDraftStore";
+import type { PreviewAnnotationPayload, ScopedThreadRef } from "@t3tools/contracts";
+import {
+  useComposerDraftStore,
+  type ComposerImageAttachment,
+  type DraftId,
+} from "../../composerDraftStore";
+import { readComposerImageBytes } from "../chat/composerAttachmentFiles";
 import { toastManager } from "../ui/toast";
-import { appendTextToComposerPrompt } from "./androidLayout.logic";
+import { appendTextToComposerPrompt, type CroppedElementImage } from "./androidLayout.logic";
 
 export type ComposerDraftTarget = ScopedThreadRef | DraftId;
 
@@ -9,6 +14,35 @@ export function insertIntoComposerPrompt(target: ComposerDraftTarget, text: stri
   const store = useComposerDraftStore.getState();
   const current = store.getComposerDraft(target)?.prompt ?? "";
   store.setPrompt(target, appendTextToComposerPrompt(current, text));
+}
+
+export async function insertComponentLinkIntoComposer(
+  target: ComposerDraftTarget,
+  annotation: PreviewAnnotationPayload,
+  screenshot?: CroppedElementImage | null,
+): Promise<{ readonly screenshotAttached: boolean }> {
+  const store = useComposerDraftStore.getState();
+  if (screenshot) {
+    await readComposerImageBytes(screenshot.file);
+  }
+  store.addPreviewAnnotation(target, annotation);
+  if (!screenshot) {
+    return { screenshotAttached: false };
+  }
+  const image: ComposerImageAttachment = {
+    type: "image",
+    id: annotation.id,
+    name: screenshot.file.name,
+    mimeType: screenshot.file.type,
+    sizeBytes: screenshot.file.size,
+    previewUrl: screenshot.dataUrl,
+    file: screenshot.file,
+  };
+  const attached = store.addImage(target, image);
+  if (!attached) {
+    store.addPreviewAnnotation(target, { ...annotation, screenshot: null });
+  }
+  return { screenshotAttached: attached };
 }
 
 export function toastAdded(title: string, description?: string): void {

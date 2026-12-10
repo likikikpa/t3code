@@ -19,7 +19,7 @@ import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import {
   copyWithToast,
-  insertIntoComposerPrompt,
+  insertComponentLinkIntoComposer,
   toastAdded,
   toastFailed,
   type ComposerDraftTarget,
@@ -36,7 +36,8 @@ import {
   type AndroidViewNode,
 } from "./androidLayoutApi";
 import {
-  cropElementFromDataUrl,
+  buildLiveViewAnnotation,
+  cropElementImageFromDataUrl,
   findNodeById,
   formatLiveViewAiLink,
   getNodeBreadcrumb,
@@ -129,8 +130,7 @@ function boxStyle(node: AndroidViewNode, snapshot: AndroidScreenSnapshot) {
 }
 
 export function AndroidLiveDevice(props: AndroidLiveDeviceProps) {
-  const { environmentId, workspaceRoot, composerDraftTarget, visible, onOpenFile, onAttachFile } =
-    props;
+  const { environmentId, workspaceRoot, composerDraftTarget, visible, onOpenFile } = props;
   const gt = useGT();
 
   const [adbAvailable, setAdbAvailable] = useState<boolean | null>(null);
@@ -293,24 +293,30 @@ export function AndroidLiveDevice(props: AndroidLiveDeviceProps) {
     source: AndroidScreenSnapshot,
     withScreenshot: boolean,
   ) => {
-    const { text } = await buildLink(node, source);
-    insertIntoComposerPrompt(composerDraftTarget, text);
-    if (withScreenshot && onAttachFile) {
-      const attached = await onAttachFile(async () => {
-        const file = await cropElementFromDataUrl(
+    const matches = await resolveMatches(node);
+    const cropped = withScreenshot
+      ? await cropElementImageFromDataUrl(
           source.screenshotDataUrl,
           node.bounds,
           source.width,
           source.height,
           `${node.shortId || node.shortClass}-element.png`,
-        );
-        if (file === null) throw new Error("Could not crop the element screenshot");
-        return file;
-      }).then(
-        () => true,
-        () => false,
-      );
-      if (attached) toastAdded(gt`Link and screenshot added to prompt`);
+        )
+      : null;
+    const annotation = buildLiveViewAnnotation({
+      node,
+      breadcrumb: getNodeBreadcrumb(source.root, node.id),
+      matches,
+      focusedActivity: source.focusedActivity,
+      screenshot: cropped,
+    });
+    const { screenshotAttached } = await insertComponentLinkIntoComposer(
+      composerDraftTarget,
+      annotation,
+      cropped,
+    );
+    if (withScreenshot) {
+      if (cropped && screenshotAttached) toastAdded(gt`Link and screenshot added to prompt`);
       else toastFailed(gt`Link added, but the screenshot could not be attached`);
       return;
     }
@@ -330,49 +336,42 @@ export function AndroidLiveDevice(props: AndroidLiveDeviceProps) {
   const buildContextMenuItems = (
     node: AndroidViewNode,
     source: AndroidScreenSnapshot,
-  ): ReadonlyArray<AndroidContextMenuItem> => {
-    const items: AndroidContextMenuItem[] = [
-      {
-        key: "link",
-        label: gt`Add link to AI prompt`,
-        icon: <MessageSquarePlusIcon />,
-        onSelect: () => void addLinkToPrompt(node, source, false),
+  ): ReadonlyArray<AndroidContextMenuItem> => [
+    {
+      key: "link",
+      label: gt`Add link to AI prompt`,
+      icon: <MessageSquarePlusIcon />,
+      onSelect: () => void addLinkToPrompt(node, source, false),
+    },
+    {
+      key: "link-shot",
+      label: gt`Add link + element screenshot to AI`,
+      icon: <ImageIcon />,
+      onSelect: () => void addLinkToPrompt(node, source, true),
+    },
+    {
+      key: "open",
+      label: gt`Open source file`,
+      icon: <FileCodeIcon />,
+      onSelect: () => {
+        void resolveMatches(node).then((matches) => {
+          const top = matches[0];
+          if (top) onOpenFile(top.relativePath, top.startLine);
+          else toastFailed(gt`No source file found for this element`);
+        });
       },
-    ];
-    if (onAttachFile) {
-      items.push({
-        key: "link-shot",
-        label: gt`Add link + element screenshot to AI`,
-        icon: <ImageIcon />,
-        onSelect: () => void addLinkToPrompt(node, source, true),
-      });
-    }
-    items.push(
-      {
-        key: "open",
-        label: gt`Open source file`,
-        icon: <FileCodeIcon />,
-        onSelect: () => {
-          void resolveMatches(node).then((matches) => {
-            const top = matches[0];
-            if (top) onOpenFile(top.relativePath, top.startLine);
-            else toastFailed(gt`No source file found for this element`);
-          });
-        },
+    },
+    {
+      key: "copy",
+      label: gt`Copy code link`,
+      icon: <CopyIcon />,
+      onSelect: () => {
+        void buildLink(node, source).then(({ text }) =>
+          copyWithToast(text, gt`Code link copied`, gt`Could not copy to clipboard`),
+        );
       },
-      {
-        key: "copy",
-        label: gt`Copy code link`,
-        icon: <CopyIcon />,
-        onSelect: () => {
-          void buildLink(node, source).then(({ text }) =>
-            copyWithToast(text, gt`Code link copied`, gt`Could not copy to clipboard`),
-          );
-        },
-      },
-    );
-    return items;
-  };
+    },
+  ];
 
   const sendInput = async (input: Omit<AndroidInputRequest, "serial">) => {
     if (serial === null) return;
@@ -735,16 +734,14 @@ export function AndroidLiveDevice(props: AndroidLiveDeviceProps) {
                   <MessageSquarePlusIcon />
                   <T>Add to AI prompt</T>
                 </Button>
-                {onAttachFile ? (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => void addLinkToPrompt(selectedNode, snapshot, true)}
-                  >
-                    <ImageIcon />
-                    <T>+ Screenshot</T>
-                  </Button>
-                ) : null}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void addLinkToPrompt(selectedNode, snapshot, true)}
+                >
+                  <ImageIcon />
+                  <T>+ Screenshot</T>
+                </Button>
               </div>
             ) : null}
             <div className="flex flex-col gap-1">

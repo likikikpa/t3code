@@ -18,7 +18,7 @@ import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";
 import {
   copyWithToast,
-  insertIntoComposerPrompt,
+  insertComponentLinkIntoComposer,
   shortPath,
   toastAdded,
   toastFailed,
@@ -36,6 +36,8 @@ import {
   type XmlLayoutNode,
 } from "./androidLayoutApi";
 import {
+  buildComposeEntryAnnotation,
+  buildXmlNodeAnnotation,
   findNodeById,
   formatComposeEntryAiLink,
   formatXmlNodeAiLink,
@@ -336,12 +338,13 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
   const openXmlMenu = (node: XmlLayoutNode, event: MouseEvent) => {
     if (doc === null) return;
     setSelectedId(node.id);
+    const breadcrumb = getNodeBreadcrumb(doc.root, node.id);
     const link = () =>
       formatXmlNodeAiLink({
         relativePath: doc.relativePath,
         absolutePath: doc.absolutePath,
         node,
-        breadcrumb: getNodeBreadcrumb(doc.root, node.id),
+        breadcrumb,
       });
     setMenu({
       x: event.clientX,
@@ -352,8 +355,15 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
           label: gt`Add link to AI prompt`,
           icon: <MessageSquarePlusIcon />,
           onSelect: () => {
-            insertIntoComposerPrompt(composerDraftTarget, link());
-            toastAdded(gt`Link added to prompt`);
+            void insertComponentLinkIntoComposer(
+              composerDraftTarget,
+              buildXmlNodeAnnotation({
+                relativePath: doc.relativePath,
+                absolutePath: doc.absolutePath,
+                node,
+                breadcrumb,
+              }),
+            ).then(() => toastAdded(gt`Link added to prompt`));
           },
         },
         {
@@ -383,14 +393,26 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
     });
   };
 
+  const composeAbsolutePath = (file: AndroidComposeFile) =>
+    workspaceRoot ? joinWorkspacePath(workspaceRoot, file.relativePath) : file.relativePath;
+
   const composeLink = (file: AndroidComposeFile, entry: ComposeEntry) =>
     formatComposeEntryAiLink({
       relativePath: file.relativePath,
-      absolutePath: workspaceRoot
-        ? joinWorkspacePath(workspaceRoot, file.relativePath)
-        : file.relativePath,
+      absolutePath: composeAbsolutePath(file),
       entry,
     });
+
+  const addComposeLinkToPrompt = (file: AndroidComposeFile, entry: ComposeEntry) => {
+    void insertComponentLinkIntoComposer(
+      composerDraftTarget,
+      buildComposeEntryAnnotation({
+        relativePath: file.relativePath,
+        absolutePath: composeAbsolutePath(file),
+        entry,
+      }),
+    ).then(() => toastAdded(gt`Link added to prompt`));
+  };
 
   const composeActions = (
     file: AndroidComposeFile,
@@ -400,10 +422,7 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
       key: "link",
       label: gt`Add link to AI prompt`,
       icon: <MessageSquarePlusIcon />,
-      onSelect: () => {
-        insertIntoComposerPrompt(composerDraftTarget, composeLink(file, entry));
-        toastAdded(gt`Link added to prompt`);
-      },
+      onSelect: () => addComposeLinkToPrompt(file, entry),
     },
     {
       key: "open",
@@ -608,10 +627,7 @@ export function AndroidProjectLayouts(props: AndroidProjectLayoutsProps) {
                     <Button
                       size="xs"
                       variant="outline"
-                      onClick={() => {
-                        insertIntoComposerPrompt(composerDraftTarget, composeLink(file, entry));
-                        toastAdded(gt`Link added to prompt`);
-                      }}
+                      onClick={() => addComposeLinkToPrompt(file, entry)}
                     >
                       <MessageSquarePlusIcon />
                       <T>Add link to AI prompt</T>

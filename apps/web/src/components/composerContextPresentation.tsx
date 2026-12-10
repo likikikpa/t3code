@@ -14,7 +14,7 @@ import type {
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { videoMimeType } from "@t3tools/shared/video";
-import { MessageCircleIcon, MousePointerClickIcon } from "lucide-react";
+import { MessageCircleIcon, MousePointerClickIcon, SmartphoneIcon } from "lucide-react";
 import { createContext, type ReactElement, type ReactNode, use } from "react";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
@@ -471,11 +471,12 @@ function PreviewAnnotationContextChip(props: {
   detailsMode: ContextPresentationCapability["details"];
 }) {
   const m = useMessages();
+  const isAndroid = props.annotation.pageUrl.startsWith("android://");
   return (
     <ContextChip
-      icon={<MousePointerClickIcon />}
+      icon={isAndroid ? <SmartphoneIcon /> : <MousePointerClickIcon />}
       label={previewAnnotationContextLabel(props.annotation, m)}
-      kindLabel={msg("Preview annotation")}
+      kindLabel={isAndroid ? msg("Android component") : msg("Preview annotation")}
       details={
         <ComposerPreviewAnnotationDetails
           annotation={props.annotation}
@@ -499,6 +500,8 @@ function ComposerPreviewAnnotationDetails({
   const m = useMessages();
   const summary = previewAnnotationTooltip(annotation, m);
   const screenshotUrl = annotation.screenshot?.dataUrl || screenshot?.previewUrl;
+  const isAndroid = annotation.pageUrl.startsWith("android://");
+  const showMissingScreenshot = !screenshotUrl && (annotation.screenshot !== null || !isAndroid);
   return (
     <div className="overflow-hidden rounded-lg border border-border/70 bg-background/70">
       {screenshotUrl ? (
@@ -507,13 +510,40 @@ function ComposerPreviewAnnotationDetails({
           alt={gt`Annotated preview crop`}
           className="max-h-64 w-full border-border/70 border-b bg-muted object-contain"
         />
-      ) : (
+      ) : showMissingScreenshot ? (
         <div className="border-border/70 border-b bg-muted/40 px-3 py-2 text-secondary-label text-xs">
           <T>Screenshot unavailable</T>
         </div>
-      )}
-      <div className="whitespace-pre-wrap wrap-break-word px-3 py-2.5 text-sm text-foreground">
-        {summary}
+      ) : null}
+      <div className="min-w-0 px-3 py-2.5">
+        <div className="whitespace-pre-wrap wrap-break-word text-sm text-foreground">{summary}</div>
+        {annotation.elements.length > 0 ? (
+          <div className="mt-2 space-y-2 border-t border-border/60 pt-2">
+            {annotation.elements.map(({ id, element }) => {
+              const source = element.source;
+              const sourceLabel = source?.fileName
+                ? `${source.fileName}${source.lineNumber === null ? "" : `:${source.lineNumber}`}`
+                : null;
+              return (
+                <div key={id} className="min-w-0">
+                  <div className="flex min-w-0 items-center gap-2 text-xs">
+                    <code className="truncate text-foreground">
+                      {element.selector || `<${element.tagName}>`}
+                    </code>
+                    {sourceLabel ? (
+                      <span className="ml-auto shrink-0 text-secondary-label">{sourceLabel}</span>
+                    ) : null}
+                  </div>
+                  {element.htmlPreview.trim() ? (
+                    <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-muted/60 px-2 py-1.5 text-3xs leading-relaxed">
+                      {element.htmlPreview.trim()}
+                    </pre>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
     </div>
   );

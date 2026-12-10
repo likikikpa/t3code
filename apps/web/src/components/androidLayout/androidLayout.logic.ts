@@ -1,3 +1,4 @@
+import type { PreviewAnnotationPayload, PreviewAnnotationScreenshot } from "@t3tools/contracts";
 import type {
   AndroidSourceMatch,
   AndroidViewBounds,
@@ -244,6 +245,278 @@ export function formatComposeEntryAiLink(input: {
   return lines.join("\n");
 }
 
+function fileBasename(filePath: string): string {
+  return filePath.split(/[\\/]/).at(-1) ?? filePath;
+}
+
+let androidAnnotationCounter = 0;
+
+function createAndroidAnnotationId(kind: "live" | "xml" | "compose"): string {
+  androidAnnotationCounter += 1;
+  const suffix = Math.random().toString(36).slice(2, 10) || "0";
+  return `android_${kind}_${Date.now().toString(36)}_${androidAnnotationCounter}_${suffix}`;
+}
+
+function formatChipLabel(primary: string, location?: string | null): string {
+  if (!location) return truncate(primary, 48);
+  const maxPrimary = Math.max(12, 48 - location.length - 3);
+  return `${truncate(primary, maxPrimary)} · ${location}`;
+}
+
+function liveViewFallbackPreview(node: AndroidViewNode): string {
+  const parts = [`<${node.shortClass || "View"}`];
+  if (node.shortId) parts.push(`android:id="@+id/${node.shortId}"`);
+  if (node.text) parts.push(`android:text="${truncate(node.text, 60)}"`);
+  if (node.contentDesc) {
+    parts.push(`android:contentDescription="${truncate(node.contentDesc, 60)}"`);
+  }
+  return `${parts.join(" ")} />`;
+}
+
+export interface CroppedElementImage {
+  readonly file: File;
+  readonly dataUrl: string;
+  readonly width: number;
+  readonly height: number;
+}
+
+export function buildLiveViewAnnotation(input: {
+  node: AndroidViewNode;
+  breadcrumb: ReadonlyArray<AndroidViewNode>;
+  matches: ReadonlyArray<AndroidSourceMatch>;
+  focusedActivity?: string | null;
+  screenshot?: CroppedElementImage | null;
+}): PreviewAnnotationPayload {
+  const { node, breadcrumb, matches, focusedActivity, screenshot } = input;
+  const top = matches[0] ?? null;
+  const createdAt = new Date().toISOString();
+  const id = createAndroidAnnotationId("live");
+  const pageTitle = focusedActivity ? `Android Live · ${focusedActivity}` : "Android Live Device";
+  const pageUrl = `android://device/${encodeURIComponent(focusedActivity || node.packageName || "screen")}`;
+
+  const primary = node.shortId
+    ? `${node.shortClass}#${node.shortId}`
+    : node.text
+      ? `${node.shortClass} "${truncate(node.text, 18)}"`
+      : node.contentDesc
+        ? `${node.shortClass} "${truncate(node.contentDesc, 18)}"`
+        : node.shortClass || "View";
+  const location = top ? `${fileBasename(top.relativePath)}:${top.startLine}` : null;
+  const comment = formatChipLabel(primary, location);
+
+  const metaLines: string[] = [];
+  if (top) {
+    const range =
+      top.endLine > top.startLine ? `${top.startLine}-${top.endLine}` : `${top.startLine}`;
+    metaLines.push(
+      `file: ${top.absolutePath}:${range} (${top.kind}, ${top.confidence} confidence)`,
+    );
+  } else {
+    metaLines.push("file: not resolved");
+  }
+  if (node.shortId) metaLines.push(`id: @+id/${node.shortId}`);
+  metaLines.push(`widget: ${node.className || node.shortClass}`);
+  if (node.text) metaLines.push(`text: "${truncate(node.text, MAX_VALUE_CHARS)}"`);
+  if (node.contentDesc) {
+    metaLines.push(`content-desc: "${truncate(node.contentDesc, MAX_VALUE_CHARS)}"`);
+  }
+  if (node.hint) metaLines.push(`hint: "${truncate(node.hint, MAX_VALUE_CHARS)}"`);
+  const { bounds } = node;
+  metaLines.push(
+    `bounds: [${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}] (${bounds.width}×${bounds.height}px)`,
+  );
+  if (breadcrumb.length > 0) {
+    metaLines.push(`hierarchy: ${breadcrumb.map(viewNodeLabel).join(" > ")}`);
+  }
+
+  const rect = {
+    x: bounds.left,
+    y: bounds.top,
+    width: bounds.width,
+    height: bounds.height,
+  };
+  const annotationScreenshot: PreviewAnnotationScreenshot | null = screenshot
+    ? {
+        dataUrl: screenshot.dataUrl,
+        width: screenshot.width,
+        height: screenshot.height,
+        cropRect: rect,
+      }
+    : null;
+
+  return {
+    id,
+    pageUrl,
+    pageTitle,
+    comment,
+    elements: [
+      {
+        id: "element_1",
+        rect,
+        element: {
+          pageUrl,
+          pageTitle,
+          tagName: node.shortClass || "view",
+          selector: viewNodeLabel(node),
+          htmlPreview: top?.snippet ? trimSnippet(top.snippet) : liveViewFallbackPreview(node),
+          componentName: top?.symbol || node.className || node.shortClass,
+          source: top
+            ? {
+                functionName: top.symbol || null,
+                fileName: top.relativePath,
+                lineNumber: top.startLine,
+                columnNumber: null,
+              }
+            : null,
+          stack: [],
+          styles: metaLines.join("\n"),
+          pickedAt: createdAt,
+        },
+      },
+    ],
+    regions: [],
+    strokes: [],
+    styleChanges: [],
+    screenshot: annotationScreenshot,
+    createdAt,
+  };
+}
+
+export function buildXmlNodeAnnotation(input: {
+  relativePath: string;
+  absolutePath: string;
+  node: XmlLayoutNode;
+  breadcrumb: ReadonlyArray<XmlLayoutNode>;
+}): PreviewAnnotationPayload {
+  const { relativePath, absolutePath, node, breadcrumb } = input;
+  const createdAt = new Date().toISOString();
+  const id = createAndroidAnnotationId("xml");
+  const pageTitle = relativePath;
+  const pageUrl = `android://layout/${relativePath}`;
+  const location = `${fileBasename(relativePath)}:${node.startLine}`;
+  const comment = formatChipLabel(xmlNodeLabel(node), location);
+
+  const range =
+    node.endLine > node.startLine ? `${node.startLine}-${node.endLine}` : `${node.startLine}`;
+  const metaLines: string[] = [`file: ${absolutePath}:${range}`];
+  const viewId = normalizeViewId(node.viewId);
+  if (viewId) metaLines.push(`id: ${viewId}`);
+  metaLines.push(`tag: <${node.tag || node.shortTag}>`);
+  if (breadcrumb.length > 0) {
+    metaLines.push(`hierarchy: ${breadcrumb.map(xmlNodeLabel).join(" > ")}`);
+  }
+  const attributeParts: string[] = [];
+  for (const name of KEY_XML_ATTRIBUTES) {
+    const value = node.attributes[name];
+    if (value !== undefined && value !== "") {
+      attributeParts.push(`${name}="${truncate(value, 60)}"`);
+    }
+  }
+  if (attributeParts.length > 0) metaLines.push(`attributes: ${attributeParts.join(" ")}`);
+
+  return {
+    id,
+    pageUrl,
+    pageTitle,
+    comment,
+    elements: [
+      {
+        id: "element_1",
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+        element: {
+          pageUrl,
+          pageTitle,
+          tagName: node.shortTag || "view",
+          selector: xmlNodeLabel(node),
+          htmlPreview: trimSnippet(node.rawSnippet),
+          componentName: node.tag || node.shortTag,
+          source: {
+            functionName: null,
+            fileName: relativePath,
+            lineNumber: node.startLine,
+            columnNumber: null,
+          },
+          stack: [],
+          styles: metaLines.join("\n"),
+          pickedAt: createdAt,
+        },
+      },
+    ],
+    regions: [],
+    strokes: [],
+    styleChanges: [],
+    screenshot: null,
+    createdAt,
+  };
+}
+
+export function buildComposeEntryAnnotation(input: {
+  relativePath: string;
+  absolutePath: string;
+  entry: ComposeEntry;
+}): PreviewAnnotationPayload {
+  const { relativePath, absolutePath, entry } = input;
+  const createdAt = new Date().toISOString();
+  const id = createAndroidAnnotationId("compose");
+  const pageTitle = relativePath;
+  const pageUrl = `android://compose/${relativePath}`;
+  const prefix = entry.isPreview ? "@Preview" : "@Composable";
+  const location = `${fileBasename(relativePath)}:${entry.startLine}`;
+  const comment = formatChipLabel(`${prefix} ${entry.name}`, location);
+
+  const range =
+    entry.endLine > entry.startLine ? `${entry.startLine}-${entry.endLine}` : `${entry.startLine}`;
+  const metaLines: string[] = [`file: ${absolutePath}:${range}`];
+  if (entry.isPreview) {
+    const label = entry.previewName ? ` "${entry.previewName}"` : "";
+    const size =
+      entry.widthDp !== null && entry.heightDp !== null
+        ? ` ${entry.widthDp}×${entry.heightDp}dp`
+        : "";
+    metaLines.push(`annotation: @Preview${label}${size}`);
+  } else {
+    metaLines.push("annotation: @Composable");
+  }
+  metaLines.push(`name: ${entry.name}`);
+
+  return {
+    id,
+    pageUrl,
+    pageTitle,
+    comment,
+    elements: [
+      {
+        id: "element_1",
+        rect: { x: 0, y: 0, width: entry.widthDp ?? 0, height: entry.heightDp ?? 0 },
+        element: {
+          pageUrl,
+          pageTitle,
+          tagName: entry.isPreview ? "preview" : "composable",
+          selector: `${prefix} ${entry.name}`,
+          htmlPreview: entry.signature
+            ? truncate(entry.signature, 200)
+            : `${prefix} fun ${entry.name}()`,
+          componentName: entry.name,
+          source: {
+            functionName: entry.name,
+            fileName: relativePath,
+            lineNumber: entry.startLine,
+            columnNumber: null,
+          },
+          stack: [],
+          styles: metaLines.join("\n"),
+          pickedAt: createdAt,
+        },
+      },
+    ],
+    regions: [],
+    strokes: [],
+    styleChanges: [],
+    screenshot: null,
+    createdAt,
+  };
+}
+
 /** Appends a block to the draft with blank-line separation, preserving existing text. */
 export function appendTextToComposerPrompt(currentPrompt: string, snippet: string): string {
   const block = snippet.replace(/^\s+|\s+$/g, "");
@@ -277,13 +550,13 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
  * Crops the element (plus padding) out of a full-screen screenshot and draws a
  * highlight outline around the element itself.
  */
-export async function cropElementFromDataUrl(
+export async function cropElementImageFromDataUrl(
   imageDataUrl: string,
   bounds: AndroidViewBounds,
   screenWidth: number,
   screenHeight: number,
   fileName: string,
-): Promise<File | null> {
+): Promise<CroppedElementImage | null> {
   if (typeof document === "undefined" || screenWidth <= 0 || screenHeight <= 0) return null;
   const image = await loadImage(imageDataUrl);
   if (image === null) return null;
@@ -322,8 +595,31 @@ export async function cropElementFromDataUrl(
   context.fillRect(outlineX, outlineY, outlineWidth, outlineHeight);
   context.strokeRect(outlineX + 1, outlineY + 1, outlineWidth - 2, outlineHeight - 2);
 
+  const dataUrl = canvas.toDataURL("image/png");
   const blob = await canvasToBlob(canvas);
   if (blob === null) return null;
   const safeName = fileName.endsWith(".png") ? fileName : `${fileName}.png`;
-  return new File([blob], safeName, { type: "image/png" });
+  return {
+    file: new File([blob], safeName, { type: "image/png" }),
+    dataUrl,
+    width: cropWidth,
+    height: cropHeight,
+  };
+}
+
+export async function cropElementFromDataUrl(
+  imageDataUrl: string,
+  bounds: AndroidViewBounds,
+  screenWidth: number,
+  screenHeight: number,
+  fileName: string,
+): Promise<File | null> {
+  const cropped = await cropElementImageFromDataUrl(
+    imageDataUrl,
+    bounds,
+    screenWidth,
+    screenHeight,
+    fileName,
+  );
+  return cropped?.file ?? null;
 }

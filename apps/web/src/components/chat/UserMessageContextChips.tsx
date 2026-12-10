@@ -20,7 +20,12 @@ import {
 import { EnvironmentContextChip } from "../EnvironmentContextChip";
 import { ThreadContextChip } from "../ThreadContextChip";
 import { ResponseReplyCard } from "./AssistantCitationChip";
-import { MessageCircleIcon, MousePointerClickIcon, PaintbrushIcon } from "lucide-react";
+import {
+  MessageCircleIcon,
+  MousePointerClickIcon,
+  PaintbrushIcon,
+  SmartphoneIcon,
+} from "lucide-react";
 import type { ComposerContextId, KnownComposerContextRecord } from "@t3tools/contracts";
 import { buildExpandedImagePreview } from "./ExpandedImagePreview";
 import { WorkspaceEntryIcon, WorkspaceEntryTooltip } from "./WorkspaceEntryIcon";
@@ -157,6 +162,9 @@ function UserMessagePreviewAnnotationDetails(props: {
   const messages = useMessages();
   const visibleElements = props.record.elements ?? [];
   const targetText = previewAnnotationTargetText(props.record, messages);
+  const isAndroid = props.record.pageUrl.startsWith("android://");
+  const showMissingScreenshot =
+    !props.image?.previewUrl && (Boolean(props.record.screenshotContextId) || !isAndroid);
   return (
     <div className="max-w-full overflow-hidden rounded-lg border border-border/70 bg-background/70">
       {props.image?.previewUrl ? (
@@ -176,11 +184,11 @@ function UserMessagePreviewAnnotationDetails(props: {
             className="max-h-64 w-full object-contain"
           />
         </button>
-      ) : (
+      ) : showMissingScreenshot ? (
         <div className="border-b border-border/70 bg-muted/40 px-3 py-2 text-secondary-label text-xs">
           <T>Screenshot unavailable</T>
         </div>
-      )}
+      ) : null}
       <div className="min-w-0 px-3 py-2.5">
         <div className="text-message-foreground text-xs font-medium">
           {props.record.pageTitle?.trim() || props.record.pageUrl || gt`Preview annotation`}
@@ -532,20 +540,27 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
     {
       kind: "preview-annotation",
       canRender: (record) => record.kind === "preview-annotation",
-      render: (record, context) =>
-        record.kind === "preview-annotation" ? (
+      render: (record, context) => {
+        if (record.kind !== "preview-annotation") {
+          return <UnavailableUserMessageContextChip {...context} />;
+        }
+        const isAndroid = record.pageUrl.startsWith("android://");
+        return (
           <UserMessageContextPopover
             copyMarkdown={context.copyMarkdown}
-            accessibleLabel={context.m(msg`Preview annotation, ${{ label: record.label }}`)}
+            accessibleLabel={
+              isAndroid
+                ? context.m(msg`Android component, ${{ label: record.label }}`)
+                : context.m(msg`Preview annotation, ${{ label: record.label }}`)
+            }
             kind="preview-annotation"
-            icon={<MousePointerClickIcon />}
+            icon={isAndroid ? <SmartphoneIcon /> : <MousePointerClickIcon />}
             label={record.label}
           >
             <UserMessagePreviewAnnotationDetails record={record} image={context.annotationImage} />
           </UserMessageContextPopover>
-        ) : (
-          <UnavailableUserMessageContextChip {...context} />
-        ),
+        );
+      },
     },
   ],
   fallback: (_kind, _record, context) => <UnavailableUserMessageContextChip {...context} />,
