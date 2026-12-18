@@ -1,4 +1,10 @@
-import { type AntigravitySettings, ProviderInstanceId, UsageReadError } from "@t3tools/contracts";
+import {
+  type AntigravitySettings,
+  type ProviderInstanceConfig,
+  ProviderInstanceId,
+  resolveProviderInstanceEnabled,
+  UsageReadError,
+} from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type {
@@ -43,6 +49,7 @@ export class AntigravityUsage extends Context.Service<
       readonly instances: ReadonlyArray<ProviderUsageInstance<AntigravitySettings>>;
       /** Configured instances that are off or not allowed; their T3-managed profiles stay unread. */
       readonly unreadInstanceIds: ReadonlyArray<ProviderInstanceId>;
+      readonly includeAgyHarness?: boolean;
       readonly windowStartMs: number;
       readonly fromMemory?: boolean;
       readonly maxStaleMs?: number;
@@ -142,11 +149,24 @@ const make = Effect.gen(function* () {
       ?.split(",")
       .map((value) => value.trim())
       .filter(Boolean);
+    const agyProfilesDir = path.join(home, ".config", "agy", "profiles");
+    const agyProfiles = configured?.length
+      ? []
+      : yield* fileSystem
+          .readDirectory(agyProfilesDir)
+          .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
     const defaults = [
-      ...["antigravity", "antigravity-cli", "antigravity-ide", "antigravity-backup"].map((name) =>
-        path.join(home, ".gemini", name),
-      ),
+      ...[
+        "antigravity",
+        "antigravity-acp",
+        "antigravity-cli",
+        "antigravity-ide",
+        "antigravity-backup",
+      ].map((name) => path.join(home, ".gemini", name)),
       path.join(home, ".config", "antigravity"),
+      ...agyProfiles.map((profile) =>
+        path.join(agyProfilesDir, profile, "gemini", "antigravity-acp"),
+      ),
     ];
     const canonical = new Set<string>();
     for (const root of configured?.length ? configured : defaults) {
@@ -210,15 +230,20 @@ const make = Effect.gen(function* () {
   const scan: AntigravityUsage["Service"]["scan"] = Effect.fn("AntigravityUsage.scan")(function* ({
     instances,
     unreadInstanceIds,
+    includeAgyHarness = false,
     windowStartMs,
     fromMemory = false,
     maxStaleMs,
   }) {
     // No allowed instance means nothing to count, not even T3's own Antigravity profiles.
-    if (instances.length === 0) return [];
+    if (instances.length === 0 && !includeAgyHarness) return [];
     yield* ensureLoaded;
     const roots: Array<string> = [];
-    for (const instance of instances) roots.push(...(yield* dataRoots(instance.environment)));
+    if (instances.length === 0 && includeAgyHarness) {
+      roots.push(...(yield* dataRoots({})));
+    } else {
+      for (const instance of instances) roots.push(...(yield* dataRoots(instance.environment)));
+    }
     for (const { instanceId } of instances) {
       roots.push(path.join(yield* profileDirectory(instanceId), "antigravity-acp"));
     }
@@ -305,6 +330,27 @@ const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(AntigravityUsage, make);
 
+function isEnabledAgyHarnessInstance(id: string, instance: ProviderInstanceConfig): boolean {
+  if (instance.driver !== "acpRegistry") return false;
+  if (!resolveProviderInstanceEnabled(instance)) return false;
+  if (instance.usageAccess === "denied") return false;
+  if (id === "agy-harness" || id.startsWith("agy-harness-")) return true;
+  const cfg = instance.config;
+  if (typeof cfg === "object" && cfg !== null) {
+    const record = cfg as Record<string, unknown>;
+    const commandPath = typeof record["commandPath"] === "string" ? record["commandPath"] : "";
+    const commandArgs = Array.isArray(record["commandArgs"]) ? record["commandArgs"] : [];
+    const base = commandPath.split(/[\\/]/u).at(-1)?.toLowerCase() ?? "";
+    if (
+      (base === "agy" || base === "agy.cmd" || base === "agy.exe") &&
+      commandArgs.some((arg) => arg === "acp-bridge")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const antigravityUsageReader: ProviderUsageReader<AntigravitySettings, AntigravityUsage> = {
   kind: "scan",
   provider: "antigravity",
@@ -318,11 +364,15 @@ export const antigravityUsageReader: ProviderUsageReader<AntigravitySettings, An
           instance.driver === "antigravity" && !read.has(ProviderInstanceId.make(id)),
       )
       .map(([id]) => ProviderInstanceId.make(id));
+    const includeAgyHarness = Object.entries(settings.providerInstances).some(([id, instance]) =>
+      isEnabledAgyHarnessInstance(id, instance),
+    );
     return AntigravityUsage.pipe(
       Effect.flatMap((usage) =>
         usage.scan({
           instances,
           unreadInstanceIds,
+          includeAgyHarness,
           windowStartMs,
           ...(fromMemory === undefined ? {} : { fromMemory }),
           ...(maxStaleMs === undefined ? {} : { maxStaleMs }),

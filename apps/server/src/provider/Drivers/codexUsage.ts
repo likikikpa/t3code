@@ -1,5 +1,7 @@
 import type { CodexSettings } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -560,12 +562,22 @@ export const codexUsageReader: ProviderUsageReader<
   directories: Effect.fn("codexUsageReader.directories")(function* ({ config, environment }) {
     if (config === undefined) return [];
     const path = yield* Path.Path;
+    const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
     const environmentHome = environment.CODEX_HOME?.trim();
     const layout = yield* resolveCodexHomeLayout(
       config.setupMode !== "managed" && !config.homePath.trim() && environmentHome
         ? { ...config, homePath: environmentHome }
         : config,
     );
-    return [{ dir: path.resolve(layout.sharedHomePath, "sessions") }];
+    const dirs = [{ dir: path.resolve(layout.sharedHomePath, "sessions") }];
+    if (Option.isSome(fileSystemOption)) {
+      const archivedDir = path.resolve(layout.sharedHomePath, "archived_sessions");
+      if (
+        yield* fileSystemOption.value.exists(archivedDir).pipe(Effect.orElseSucceed(() => false))
+      ) {
+        dirs.push({ dir: archivedDir });
+      }
+    }
+    return dirs;
   }),
 };

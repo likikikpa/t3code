@@ -31,6 +31,7 @@ import {
 } from "./ComposerModelEffort";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
+import { AgyThreadAccountPicker } from "../agy/AgyThreadAccountPicker";
 
 /**
  * The composer footer controls: the model picker (which also holds effort, speed and
@@ -266,6 +267,15 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      <AgyThreadAccountPicker
+        environmentId={environmentId}
+        threadId={routeThreadRef.threadId}
+        selectedProvider={selectedProvider}
+        selectedInstanceId={selectedInstanceId}
+        selectedModel={selectedModel}
+        size={controlSize}
+        disabled={isSendBusy}
+      />
 
       <>
         {restingBlockDefs.map((def, index) => {

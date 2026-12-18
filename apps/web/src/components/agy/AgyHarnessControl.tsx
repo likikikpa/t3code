@@ -1,3 +1,4 @@
+import { formatDayShort, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { T, useGT, Var } from "gt-react";
 import {
   AlertTriangleIcon,
@@ -5,6 +6,7 @@ import {
   ArrowUpIcon,
   CheckIcon,
   CopyIcon,
+  DollarSignIcon,
   DownloadIcon,
   ExternalLinkIcon,
   FlameIcon,
@@ -20,7 +22,7 @@ import {
   XIcon,
   ZapIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { cn } from "../../lib/utils";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { readPreparedConnection, usePreparedConnection } from "../../state/session";
@@ -37,6 +39,8 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Switch } from "../ui/switch";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { publishAgySharedSnapshot } from "./AgyThreadAccountPicker";
 
 interface AgyQuotaBucket {
   readonly label: string;
@@ -72,6 +76,34 @@ interface AgyCooldownInfo {
   readonly reason: string;
 }
 
+interface AgyResetCreditItem {
+  readonly id: string;
+  readonly status: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly expires_at?: string | null;
+  readonly expires_epoch?: number | null;
+}
+
+interface AgyResetCredits {
+  readonly available_count: number;
+  readonly applicable_available_count?: number;
+  readonly limit_reached?: boolean;
+  readonly next_credit_id?: string | null;
+  readonly next_expires_at?: string | null;
+  readonly next_title?: string | null;
+  readonly next_description?: string | null;
+  readonly credits?: ReadonlyArray<AgyResetCreditItem>;
+}
+
+interface AgyResetCreditResult {
+  readonly ok: boolean;
+  readonly profile: string;
+  readonly outcome?: "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed" | string;
+  readonly code?: string;
+  readonly credit_id?: string | null;
+}
+
 interface AgyAccountRow {
   readonly index: number;
   readonly name: string;
@@ -83,6 +115,7 @@ interface AgyAccountRow {
   readonly error: string;
   readonly reason: string;
   readonly cooldowns: Readonly<Record<string, AgyCooldownInfo>>;
+  readonly reset_credits?: AgyResetCredits;
 }
 
 interface AgyWarmupItem {
@@ -124,6 +157,8 @@ interface AgySnapshot {
     readonly google: ReadonlyArray<AgyAccountRow>;
     readonly codex: ReadonlyArray<AgyAccountRow>;
   };
+  readonly codex_reset_credits_total?: number;
+  readonly thread_accounts?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly codex_cli_importable?: boolean;
   readonly installed?: boolean;
   readonly agy_bin?: string;
@@ -131,6 +166,7 @@ interface AgySnapshot {
   readonly provider_instance_id?: string;
   readonly studio_synced?: boolean;
   readonly warmup?: AgyWarmupSummary;
+  readonly reset_credit?: AgyResetCreditResult;
   readonly removed?: {
     readonly profile: string;
     readonly provider: "google" | "codex";
@@ -151,7 +187,114 @@ interface AgyOAuthLoginState {
   readonly snapshot: AgySnapshot | null;
 }
 
-type AgyTab = "limits" | "accounts" | "drain";
+type AgySpendFamily = "gemini" | "gpt" | "claude" | "other";
+
+interface AgySpendFamilySummary {
+  readonly family: AgySpendFamily;
+  readonly label: string;
+  readonly costUsd: number;
+  readonly uncachedCostUsd: number;
+  readonly totalTokens: number;
+  readonly blendedPerMillionUsd: number;
+  readonly sharePct: number;
+}
+
+interface AgySpendModelSummary {
+  readonly model: string;
+  readonly provider: string;
+  readonly family: AgySpendFamily;
+  readonly costUsd: number;
+  readonly uncachedCostUsd: number;
+  readonly cacheSavingsUsd: number;
+  readonly totalTokens: number;
+  readonly uncachedInputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly cacheCreationTokens: number;
+  readonly outputTokens: number;
+  readonly blendedPerMillionUsd: number;
+  readonly costSource: "providerReported" | "modelPriced" | "unpriced";
+  readonly records: number;
+}
+
+interface AgySpendDaySummary {
+  readonly day: string;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+  readonly uncachedCostUsd: number;
+  readonly byFamily: Readonly<Record<AgySpendFamily, number>>;
+}
+
+interface AgySpendSnapshot {
+  readonly windowDays: number;
+  readonly sinceDay: string;
+  readonly untilDay: string;
+  readonly timeZone: string;
+  readonly updatedAtMs: number;
+  readonly scanDurationMs: number;
+  readonly pricing: {
+    readonly status: "fresh" | "cached" | "unavailable";
+    readonly source: string;
+    readonly fetchedAt: string | null;
+    readonly knownModels: number;
+  };
+  readonly today: {
+    readonly day: string;
+    readonly costUsd: number;
+    readonly uncachedCostUsd: number;
+    readonly totalTokens: number;
+  };
+  readonly totals: {
+    readonly costUsd: number;
+    readonly uncachedCostUsd: number;
+    readonly cacheSavingsUsd: number;
+    readonly totalTokens: number;
+    readonly uncachedInputTokens: number;
+    readonly cachedInputTokens: number;
+    readonly cacheCreationTokens: number;
+    readonly outputTokens: number;
+    readonly reasoningTokens: number;
+    readonly blendedPerMillionUsd: number;
+    readonly cacheHitRate: number;
+    readonly records: number;
+    readonly unpricedRecords: number;
+  };
+  readonly families: ReadonlyArray<AgySpendFamilySummary>;
+  readonly models: ReadonlyArray<AgySpendModelSummary>;
+  readonly daily: ReadonlyArray<AgySpendDaySummary>;
+}
+
+type AgySpendWindowDays = 1 | 4 | 7 | 30;
+const SPEND_AUTO_REFRESH_MS = 30_000;
+
+function formatCompactUsd(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "$0.00";
+  if (value >= 1000) return `$${value.toFixed(0)}`;
+  if (value >= 100) return `$${value.toFixed(1)}`;
+  return formatUsd(value);
+}
+
+function formatBlendedPerMillion(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "$0.00/1M";
+  if (value < 0.01) return `$${value.toFixed(4)}/1M`;
+  if (value < 1) return `$${value.toFixed(3)}/1M`;
+  return `$${value.toFixed(2)}/1M`;
+}
+
+function spendFamilyBarColor(family: AgySpendFamily): string {
+  if (family === "gemini") return "bg-[var(--chart-1)]";
+  if (family === "gpt") return "bg-[var(--chart-2)]";
+  if (family === "claude") return "bg-[var(--chart-3)]";
+  return "bg-muted-foreground/60";
+}
+
+function renderSpendFamilyIcon(family: AgySpendFamily) {
+  if (family === "gemini") return <GeminiIcon className="size-3.5 shrink-0" />;
+  if (family === "gpt") return <OpenAI className="size-3.5 shrink-0 text-success" />;
+  if (family === "claude") return <ClaudeAI className="size-3.5 shrink-0" />;
+  return <DollarSignIcon className="size-3.5 shrink-0 text-muted-foreground" />;
+}
+
+type AgyTab = "limits" | "spend" | "accounts" | "drain";
 
 async function agyApiRequest<T>(
   environmentId: ReturnType<typeof usePrimaryEnvironmentId>,
@@ -228,6 +371,21 @@ function renderQuotaGroupIcon(label: string) {
   return null;
 }
 
+function formatResetExpiry(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    }).format(new Date(parsed));
+  } catch {
+    return null;
+  }
+}
+
 function mergeSnapshotKeepingQuota(prev: AgySnapshot | null, data: AgySnapshot): AgySnapshot {
   if (!prev) return data;
   const mergeRows = (
@@ -237,12 +395,17 @@ function mergeSnapshotKeepingQuota(prev: AgySnapshot | null, data: AgySnapshot):
     const prevByName = new Map(prevRows.map((row) => [row.name, row]));
     return nextRows.map((row) => {
       const existing = prevByName.get(row.name);
-      if (!existing || row.groups.length > 0 || row.error) return row;
+      if (!existing) return row;
+      const keepResetCredits = row.reset_credits ?? existing.reset_credits;
+      if (row.groups.length > 0 || row.error) {
+        return keepResetCredits ? { ...row, reset_credits: keepResetCredits } : row;
+      }
       return {
         ...row,
         groups: existing.groups,
         error: existing.error,
         reason: existing.reason,
+        ...(keepResetCredits ? { reset_credits: keepResetCredits } : {}),
       };
     });
   };
@@ -250,12 +413,18 @@ function mergeSnapshotKeepingQuota(prev: AgySnapshot | null, data: AgySnapshot):
     data.shared_quota && data.shared_quota.groups.length > 0
       ? data.shared_quota
       : prev.shared_quota;
+  const mergedCodex = mergeRows(prev.accounts.codex, data.accounts.codex);
+  const mergedResetTotal =
+    typeof data.codex_reset_credits_total === "number" && data.codex_reset_credits_total > 0
+      ? data.codex_reset_credits_total
+      : mergedCodex.reduce((sum, row) => sum + (row.reset_credits?.available_count ?? 0), 0);
   return {
     ...data,
     accounts: {
       google: mergeRows(prev.accounts.google, data.accounts.google),
-      codex: mergeRows(prev.accounts.codex, data.accounts.codex),
+      codex: mergedCodex,
     },
+    codex_reset_credits_total: mergedResetTotal,
     ...(nextShared ? { shared_quota: nextShared } : {}),
   };
 }
@@ -267,11 +436,38 @@ export function AgyHarnessControl() {
   const connectionReady = preparedConnection._tag === "Some";
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<AgyTab>("limits");
-  const [snapshot, setSnapshot] = useState<AgySnapshot | null>(null);
+  const [snapshot, setSnapshotState] = useState<AgySnapshot | null>(null);
+  const commitSnapshot = useEffectEvent(
+    (next: AgySnapshot | null | ((prev: AgySnapshot | null) => AgySnapshot | null)) => {
+      setSnapshotState((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (resolved && primaryEnvironmentId) {
+          queueMicrotask(() => {
+            publishAgySharedSnapshot(primaryEnvironmentId, resolved);
+          });
+        }
+        return resolved;
+      });
+    },
+  );
+  const setSnapshot = (
+    next: AgySnapshot | null | ((prev: AgySnapshot | null) => AgySnapshot | null),
+  ) => {
+    setSnapshotState((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next;
+      if (resolved && primaryEnvironmentId) {
+        queueMicrotask(() => {
+          publishAgySharedSnapshot(primaryEnvironmentId, resolved);
+        });
+      }
+      return resolved;
+    });
+  };
   const [loading, setLoading] = useState(false);
   const [refreshingLimits, setRefreshingLimits] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmRemoveKey, setConfirmRemoveKey] = useState<string | null>(null);
+  const [confirmResetCreditProfile, setConfirmResetCreditProfile] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncStudio, setSyncStudio] = useState(false);
@@ -279,6 +475,74 @@ export function AgyHarnessControl() {
   const [addProfileName, setAddProfileName] = useState("");
   const [loginState, setLoginState] = useState<AgyOAuthLoginState | null>(null);
   const [copiedLoginUrl, setCopiedLoginUrl] = useState(false);
+  const [spend, setSpend] = useState<AgySpendSnapshot | null>(null);
+  const [spendDays, setSpendDays] = useState<AgySpendWindowDays>(7);
+  const [refreshingSpend, setRefreshingSpend] = useState(false);
+  const [spendError, setSpendError] = useState<string | null>(null);
+  const spendFetchInFlightRef = useRef(false);
+  const spendRequestSeqRef = useRef(0);
+
+  const fetchSpend = async (
+    days: AgySpendWindowDays,
+    options?: { readonly forceRefresh?: boolean; readonly background?: boolean },
+  ) => {
+    if (!connectionReady) return;
+    const forceRefresh = options?.forceRefresh === true;
+    const background = options?.background === true;
+    if (background && spendFetchInFlightRef.current) return;
+    const seq = ++spendRequestSeqRef.current;
+    spendFetchInFlightRef.current = true;
+    if (!background || forceRefresh) setRefreshingSpend(true);
+    if (forceRefresh) setSpendError(null);
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+      const query = `/api/agy/spend?days=${days}&tz=${encodeURIComponent(tz)}${forceRefresh ? "&refresh=1" : ""}`;
+      const data = await agyApiRequest<AgySpendSnapshot>(primaryEnvironmentId, query);
+      if (seq !== spendRequestSeqRef.current) return;
+      setSpend(data);
+      setSpendError(null);
+    } catch (err) {
+      if (seq !== spendRequestSeqRef.current) return;
+      setSpendError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === spendRequestSeqRef.current) {
+        spendFetchInFlightRef.current = false;
+        setRefreshingSpend(false);
+      }
+    }
+  };
+
+  const pollSpend = useEffectEvent(
+    (
+      envId: ReturnType<typeof usePrimaryEnvironmentId>,
+      days: AgySpendWindowDays,
+      skipIfInFlight: boolean,
+    ) => {
+      if (!connectionReady) return;
+      if (skipIfInFlight && spendFetchInFlightRef.current) return;
+      const seq = ++spendRequestSeqRef.current;
+      spendFetchInFlightRef.current = true;
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+      void agyApiRequest<AgySpendSnapshot>(
+        envId,
+        `/api/agy/spend?days=${days}&tz=${encodeURIComponent(tz)}`,
+      )
+        .then((data) => {
+          if (seq !== spendRequestSeqRef.current) return;
+          setSpend(data);
+          setSpendError(null);
+        })
+        .catch((err) => {
+          if (seq !== spendRequestSeqRef.current) return;
+          setSpendError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (seq === spendRequestSeqRef.current) {
+            spendFetchInFlightRef.current = false;
+          }
+        });
+    },
+  );
 
   const refreshLimits = async () => {
     setRefreshingLimits(true);
@@ -299,7 +563,7 @@ export function AgyHarnessControl() {
     void agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/status")
       .then((data) => {
         if (cancelled) return;
-        setSnapshot(data);
+        commitSnapshot(data);
         setError(null);
       })
       .catch((err) => {
@@ -314,10 +578,33 @@ export function AgyHarnessControl() {
     };
   }, [connectionReady, primaryEnvironmentId]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls live API dollar spend on a 30s timer and page visibility changes
+  useEffect(() => {
+    if (!connectionReady) return;
+    pollSpend(primaryEnvironmentId, spendDays, false);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        pollSpend(primaryEnvironmentId, spendDays, true);
+      }
+    };
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        pollSpend(primaryEnvironmentId, spendDays, true);
+      }
+    }, SPEND_AUTO_REFRESH_MS);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [connectionReady, primaryEnvironmentId, spendDays]);
+
   const handleOpenDialog = () => {
     setOpen(true);
     setConfirmRemoveKey(null);
+    setConfirmResetCreditProfile(null);
     void refreshLimits();
+    void fetchSpend(spendDays, { background: true });
   };
 
   const handleSwitchAccount = async (
@@ -516,6 +803,49 @@ export function AgyHarnessControl() {
     setBusyAction(null);
   };
 
+  const handleConsumeResetCredit = async (profile: string, creditId?: string | null) => {
+    setBusyAction(`reset-credit:${profile}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await agyApiRequest<AgySnapshot>(
+        primaryEnvironmentId,
+        "/api/agy/codex/reset-credit",
+        {
+          method: "POST",
+          body: {
+            profile,
+            ...(creditId ? { creditId } : {}),
+          },
+        },
+      );
+      setSnapshot(data);
+      setConfirmResetCreditProfile(null);
+      const outcome = data.reset_credit?.outcome;
+      if (outcome === "reset") {
+        setNotice(gt`Usage reset applied for ${profile}. Limits refreshed.`);
+      } else if (outcome === "nothingToReset") {
+        setNotice(gt`${profile} has no exhausted limit to reset right now.`);
+      } else if (outcome === "noCredit") {
+        setError(gt`No usage reset credit left on ${profile}.`);
+      } else if (outcome === "alreadyRedeemed") {
+        setNotice(gt`That reset credit on ${profile} was already redeemed. Limits refreshed.`);
+      } else {
+        setNotice(gt`Refreshed usage reset status for ${profile}.`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "HTTP 404") {
+        setError(
+          gt`The running AGY Web App server does not have the reset-credit route loaded yet. Restart it with "agy stop && agy start" and refresh.`,
+        );
+      } else {
+        setError(msg);
+      }
+    }
+    setBusyAction(null);
+  };
+
   const handleOpenAddAccount = (provider: "google" | "codex") => {
     setAddAccountProvider(provider);
     setAddProfileName("");
@@ -624,7 +954,7 @@ export function AgyHarnessControl() {
             setAddAccountProvider(null);
             setAddProfileName("");
             if (data.snapshot) {
-              setSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data.snapshot!));
+              commitSnapshot((prev) => mergeSnapshotKeepingQuota(prev, data.snapshot!));
             }
             const label = data.profile?.email
               ? `${data.profile.name} (${data.profile.email})`
@@ -633,7 +963,7 @@ export function AgyHarnessControl() {
             if (!data.snapshot) {
               void agyApiRequest<AgySnapshot>(primaryEnvironmentId, "/api/agy/limits")
                 .then((limits) => {
-                  if (!cancelled) setSnapshot(limits);
+                  if (!cancelled) commitSnapshot(limits);
                 })
                 .catch(() => {});
             }
@@ -665,9 +995,35 @@ export function AgyHarnessControl() {
     snapshot?.accounts.codex.find((row) => row.name === activeCodexName) ??
     snapshot?.accounts.codex[0];
   const activeCodexLowestPct = lowestAccountPct(activeCodexRow);
+  const codexResetCreditsTotal =
+    typeof snapshot?.codex_reset_credits_total === "number"
+      ? snapshot.codex_reset_credits_total
+      : (snapshot?.accounts.codex.reduce(
+          (sum, row) => sum + (row.reset_credits?.available_count ?? 0),
+          0,
+        ) ?? 0);
+
+  const spendUpdatedLabel = spend
+    ? new Date(spend.updatedAtMs).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      })
+    : null;
+
+  const spendWindowOptions: ReadonlyArray<{
+    readonly days: AgySpendWindowDays;
+    readonly label: string;
+  }> = [
+    { days: 1, label: gt`Today` },
+    { days: 4, label: gt`4d` },
+    { days: 7, label: gt`7d` },
+    { days: 30, label: gt`30d` },
+  ];
 
   const tabs = [
     { id: "limits", label: gt`Limits`, icon: GaugeIcon },
+    { id: "spend", label: gt`API Spend`, icon: DollarSignIcon },
     { id: "accounts", label: gt`Account Switcher`, icon: UsersIcon },
     { id: "drain", label: gt`Step-by-Step Eating`, icon: LayersIcon },
   ] as const;
@@ -682,8 +1038,8 @@ export function AgyHarnessControl() {
       <button
         type="button"
         onClick={handleOpenDialog}
-        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent/60"
-        aria-label={gt`Open AGY Harness (Limits, Account Switcher & Step-by-Step Eating)`}
+        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 max-sm:min-h-11 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent/60"
+        aria-label={gt`Open AGY Harness (Limits, API Spend, Account Switcher & Step-by-Step Eating)`}
       >
         <span className="flex min-w-0 items-center gap-1.5">
           <span
@@ -704,6 +1060,20 @@ export function AgyHarnessControl() {
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-1.5">
+          {spend ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <span className="rounded bg-primary/10 px-1 py-0.5 font-mono text-2xs font-medium text-primary">
+                    {formatCompactUsd(spend.today.costUsd)}
+                  </span>
+                }
+              />
+              <TooltipPopup>
+                {gt`Today: ${formatUsd(spend.today.costUsd)} · Last ${spend.windowDays}d: ${formatUsd(spend.totals.costUsd)} · Avg: ${formatBlendedPerMillion(spend.totals.blendedPerMillionUsd)} (auto-updates every 30s)`}
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
           {activeLowestPct !== null ? (
             <span className={cn("font-mono text-2xs font-medium", pctTextColor(activeLowestPct))}>
               {Math.round(activeLowestPct)}%
@@ -720,6 +1090,23 @@ export function AgyHarnessControl() {
               <span>{Math.round(activeCodexLowestPct)}%</span>
             </span>
           ) : null}
+          {codexResetCreditsTotal > 0 ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <span className="inline-flex items-center gap-0.5 rounded bg-success/15 px-1 py-0.5 font-mono text-2xs font-medium text-success">
+                    <RotateCcwIcon className="size-2.5 shrink-0" aria-hidden="true" />
+                    <span>{codexResetCreditsTotal}</span>
+                  </span>
+                }
+              />
+              <TooltipPopup>
+                {codexResetCreditsTotal === 1
+                  ? gt`1 ChatGPT usage reset credit available. Click to view or redeem.`
+                  : gt`${codexResetCreditsTotal} ChatGPT usage reset credits available. Click to view or redeem.`}
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
           {snapshot?.auto_drain ? (
             <FlameIcon className="size-3.5 text-success" aria-hidden="true" />
           ) : (
@@ -731,10 +1118,10 @@ export function AgyHarnessControl() {
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup className="max-w-2xl">
           <DialogHeader>
-            <div className="flex items-center justify-between gap-3 pr-6">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:pr-6">
               <div>
                 <DialogTitle>
-                  <span className="flex items-center gap-2">
+                  <span className="flex flex-wrap items-center gap-2 max-sm:pr-6">
                     <FlameIcon className="size-4 text-success" />
                     <span>
                       <T>AGY Harness</T>
@@ -746,13 +1133,13 @@ export function AgyHarnessControl() {
                     ) : null}
                   </span>
                 </DialogTitle>
-                <DialogDescription>
+                <DialogDescription className="max-sm:sr-only">
                   <T>
                     Live quota limits, instant account switcher, and step-by-step account eating.
                   </T>
                 </DialogDescription>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 max-sm:*:flex-1">
                 <Button
                   size="sm"
                   variant="default"
@@ -776,7 +1163,7 @@ export function AgyHarnessControl() {
           </DialogHeader>
 
           <DialogPanel>
-            <div className="space-y-4">
+            <div className="space-y-4 max-sm:wrap-anywhere">
               {snapshot && !snapshot.provider_registered ? (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success/10 p-3 text-xs">
                   <div className="space-y-0.5">
@@ -940,7 +1327,7 @@ export function AgyHarnessControl() {
                                 onChange={(event) => setAddProfileName(event.target.value)}
                                 placeholder={gt`Optional (leave blank to auto-name from email)`}
                                 disabled={isStarting}
-                                className="h-8 min-w-48 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                                className="h-8 min-w-0 flex-1 max-sm:h-11 max-sm:text-base sm:min-w-48 rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                               />
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -983,20 +1370,21 @@ export function AgyHarnessControl() {
                 </div>
               ) : null}
 
-              <div className="flex items-center gap-1 rounded-lg bg-muted/60 p-1">
+              <div className="grid grid-cols-2 items-stretch gap-1 rounded-lg bg-muted/60 p-1 sm:flex">
                 {tabs.map(({ id, label, icon: Icon }) => (
                   <button
                     key={id}
                     type="button"
+                    aria-pressed={tab === id}
                     onClick={() => setTab(id)}
                     className={cn(
-                      "flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                      "flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-1 py-1.5 max-sm:min-h-11 sm:px-3 text-xs font-medium transition-colors",
                       tab === id
                         ? "bg-background text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
-                    <Icon className="size-3.5" />
+                    <Icon className="size-3.5 shrink-0" />
                     <span>{label}</span>
                   </button>
                 ))}
@@ -1073,6 +1461,42 @@ export function AgyHarnessControl() {
                     </div>
                   ) : null}
 
+                  {spend ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/60 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                          <DollarSignIcon className="size-3.5 text-primary" />
+                          <T>API Spend</T>
+                        </span>
+                        <span className="font-mono text-foreground">
+                          <span className="text-muted-foreground">
+                            <T>Today:</T>{" "}
+                          </span>
+                          <span className="font-semibold text-primary">
+                            {formatUsd(spend.today.costUsd)}
+                          </span>
+                        </span>
+                        <span className="font-mono text-foreground">
+                          <span className="text-muted-foreground">
+                            {spend.windowDays === 1 ? gt`1d:` : gt`${spend.windowDays}d:`}{" "}
+                          </span>
+                          <span className="font-semibold">{formatUsd(spend.totals.costUsd)}</span>
+                        </span>
+                        <span className="font-mono text-2xs text-muted-foreground">
+                          {formatBlendedPerMillion(spend.totals.blendedPerMillionUsd)}
+                        </span>
+                        {spendUpdatedLabel ? (
+                          <span className="text-2xs text-muted-foreground">
+                            · {spendUpdatedLabel}
+                          </span>
+                        ) : null}
+                      </div>
+                      <Button size="xs" variant="outline" onClick={() => setTab("spend")}>
+                        <T>View breakdown</T>
+                      </Button>
+                    </div>
+                  ) : null}
+
                   {snapshot?.codex_cli_importable ? (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success/10 p-3 text-xs">
                       <div className="flex items-center gap-2">
@@ -1146,6 +1570,14 @@ export function AgyHarnessControl() {
                             const isRemoving = busyAction === `remove:${rowKey}`;
                             const isWarmingRow = busyAction === `warmup:${key}:${row.name}`;
                             const hasError = Boolean(row.error);
+                            const resetCredits = key === "codex" ? row.reset_credits : undefined;
+                            const resetCreditCount = resetCredits?.available_count ?? 0;
+                            const resetExpiryLabel = formatResetExpiry(
+                              resetCredits?.next_expires_at,
+                            );
+                            const isConfirmingReset =
+                              key === "codex" && confirmResetCreditProfile === row.name;
+                            const isRedeemingReset = busyAction === `reset-credit:${row.name}`;
                             return (
                               <div
                                 key={rowKey}
@@ -1157,7 +1589,7 @@ export function AgyHarnessControl() {
                                 )}
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex min-w-0 items-center gap-2">
+                                  <div className="flex min-w-0 items-center gap-2 max-sm:flex-wrap">
                                     <span className="font-mono text-xs text-muted-foreground">
                                       #{row.index}
                                     </span>
@@ -1174,6 +1606,34 @@ export function AgyHarnessControl() {
                                         {row.tier}
                                       </Badge>
                                     ) : null}
+                                    {resetCreditCount > 0 ? (
+                                      <Tooltip>
+                                        <TooltipTrigger
+                                          render={
+                                            <span className="inline-flex items-center gap-1 rounded-full border border-success/35 bg-success/10 px-2 py-0.5 text-2xs font-medium text-success">
+                                              <RotateCcwIcon className="size-3 shrink-0" />
+                                              <span>
+                                                {resetCreditCount === 1
+                                                  ? gt`1 reset credit`
+                                                  : gt`${resetCreditCount} reset credits`}
+                                              </span>
+                                            </span>
+                                          }
+                                        />
+                                        <TooltipPopup>
+                                          {[
+                                            resetCredits?.next_title ||
+                                              gt`ChatGPT usage reset credit`,
+                                            resetCredits?.next_description || null,
+                                            resetExpiryLabel
+                                              ? gt`Expires ${resetExpiryLabel}`
+                                              : null,
+                                          ]
+                                            .filter(Boolean)
+                                            .join(" · ")}
+                                        </TooltipPopup>
+                                      </Tooltip>
+                                    ) : null}
                                     {hasError ? (
                                       <Badge size="sm" variant="destructive">
                                         <AlertTriangleIcon className="mr-1 size-3" />
@@ -1181,7 +1641,7 @@ export function AgyHarnessControl() {
                                       </Badge>
                                     ) : null}
                                   </div>
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     {row.active_for.map((fam) => (
                                       <Badge key={fam} size="sm" variant="default">
                                         <T>
@@ -1317,6 +1777,86 @@ export function AgyHarnessControl() {
                                     ))}
                                   </div>
                                 )}
+
+                                {key === "codex" && !hasError && resetCreditCount > 0 ? (
+                                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-success/30 bg-success/10 px-2.5 py-2 text-xs">
+                                    <div className="min-w-0 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                                        <RotateCcwIcon className="size-3.5 shrink-0 text-success" />
+                                        <span>
+                                          {resetCredits?.next_title || gt`Usage reset available`}
+                                        </span>
+                                        {resetCredits?.limit_reached ? (
+                                          <Badge size="sm" variant="default">
+                                            <T>Limit reached</T>
+                                          </Badge>
+                                        ) : null}
+                                      </div>
+                                      <div className="text-2xs text-muted-foreground">
+                                        {resetCredits?.next_description ? (
+                                          <span>{resetCredits.next_description}</span>
+                                        ) : (
+                                          <T>Redeem 1 credit to immediately clear rate limits.</T>
+                                        )}
+                                        {resetExpiryLabel ? (
+                                          <span>
+                                            {" "}
+                                            ·{" "}
+                                            <T>
+                                              Expires <Var>{resetExpiryLabel}</Var>
+                                            </T>
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                    {isConfirmingReset ? (
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        <Button
+                                          size="xs"
+                                          variant="default"
+                                          disabled={busyAction !== null}
+                                          onClick={() =>
+                                            void handleConsumeResetCredit(
+                                              row.name,
+                                              resetCredits?.next_credit_id,
+                                            )
+                                          }
+                                        >
+                                          {isRedeemingReset ? (
+                                            <Loader2Icon className="size-3 animate-spin" />
+                                          ) : (
+                                            <RotateCcwIcon className="size-3" />
+                                          )}
+                                          <span>
+                                            {isRedeemingReset ? gt`Resetting…` : gt`Confirm reset`}
+                                          </span>
+                                        </Button>
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          disabled={busyAction !== null}
+                                          onClick={() => setConfirmResetCreditProfile(null)}
+                                        >
+                                          <T>Cancel</T>
+                                        </Button>
+                                      </div>
+                                    ) : (
+                                      <Button
+                                        size="xs"
+                                        variant={
+                                          resetCredits?.limit_reached ? "default" : "outline"
+                                        }
+                                        disabled={busyAction !== null}
+                                        onClick={() => setConfirmResetCreditProfile(row.name)}
+                                      >
+                                        <RotateCcwIcon className="size-3" />
+                                        <span>
+                                          <T>Reset usage</T>
+                                        </span>
+                                      </Button>
+                                    )}
+                                  </div>
+                                ) : null}
                               </div>
                             );
                           })}
@@ -1324,6 +1864,373 @@ export function AgyHarnessControl() {
                       </div>
                     );
                   })}
+                </div>
+              ) : null}
+
+              {tab === "spend" ? (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1 rounded-md bg-muted/60 p-0.5">
+                      {spendWindowOptions.map((opt) => (
+                        <button
+                          key={opt.days}
+                          type="button"
+                          onClick={() => setSpendDays(opt.days)}
+                          className={cn(
+                            "rounded px-2.5 py-1 max-sm:min-h-10 text-xs font-medium transition-colors",
+                            spendDays === opt.days
+                              ? "bg-background text-foreground shadow-xs"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+                      <span>
+                        <T>Auto-updates every 30s</T>
+                        {spendUpdatedLabel ? ` · ${spendUpdatedLabel}` : ""}
+                      </span>
+                      {spend ? (
+                        <Badge
+                          size="sm"
+                          variant={
+                            spend.pricing.status === "unavailable" ? "destructive" : "secondary"
+                          }
+                          title={
+                            spend.pricing.fetchedAt
+                              ? gt`Pricing table (${spend.pricing.source}) synced ${spend.pricing.fetchedAt}`
+                              : gt`Pricing table (${spend.pricing.source})`
+                          }
+                        >
+                          {spend.pricing.knownModels > 0
+                            ? gt`LiteLLM · ${spend.pricing.knownModels} models`
+                            : gt`Rates unavailable`}
+                        </Badge>
+                      ) : null}
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={refreshingSpend}
+                        onClick={() => void fetchSpend(spendDays, { forceRefresh: true })}
+                        title={gt`Re-scan sessions and refresh latest API model pricing`}
+                      >
+                        <RefreshCwIcon
+                          className={cn("size-3", refreshingSpend && "animate-spin")}
+                        />
+                        <span>{refreshingSpend ? gt`Updating…` : gt`Refresh`}</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  {spendError ? (
+                    <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                      {spendError}
+                    </div>
+                  ) : null}
+
+                  {!spend ? (
+                    <div className="rounded-lg border border-dashed border-border/70 bg-muted/20 p-6 text-center text-xs text-muted-foreground">
+                      {refreshingSpend ? (
+                        <span className="inline-flex items-center gap-2">
+                          <Loader2Icon className="size-3.5 animate-spin" />
+                          <T>Calculating live API spend across all accounts…</T>
+                        </span>
+                      ) : (
+                        <T>No spend data loaded yet.</T>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                        <div className="rounded-lg border border-primary/30 bg-primary/5 p-2.5">
+                          <div className="text-2xs text-muted-foreground">
+                            <T>API Cost (w/ cache)</T>
+                          </div>
+                          <div className="mt-1 font-mono text-base font-semibold text-foreground">
+                            {formatUsd(spend.totals.costUsd)}
+                          </div>
+                          <div className="mt-0.5 font-mono text-2xs text-primary">
+                            <T>
+                              Today: <Var>{formatUsd(spend.today.costUsd)}</Var>
+                            </T>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-border/70 bg-card/50 p-2.5">
+                          <div className="text-2xs text-muted-foreground">
+                            <T>Total Tokens</T>
+                          </div>
+                          <div className="mt-1 font-mono text-base font-semibold text-foreground">
+                            {formatTokens(spend.totals.totalTokens)}
+                          </div>
+                          <div className="mt-0.5 font-mono text-2xs text-muted-foreground">
+                            <T>
+                              Cache hit: <Var>{Math.round(spend.totals.cacheHitRate * 100)}</Var>%
+                            </T>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-border/70 bg-card/50 p-2.5">
+                          <div className="text-2xs text-muted-foreground">
+                            <T>Blended Rate</T>
+                          </div>
+                          <div className="mt-1 font-mono text-base font-semibold text-foreground">
+                            {formatBlendedPerMillion(spend.totals.blendedPerMillionUsd)}
+                          </div>
+                          <div className="mt-0.5 font-mono text-2xs text-muted-foreground">
+                            <T>
+                              <Var>{spend.totals.records.toLocaleString()}</Var> calls
+                            </T>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-border/70 bg-card/50 p-2.5">
+                          <div className="text-2xs text-muted-foreground">
+                            <T>Without Caching</T>
+                          </div>
+                          <div className="mt-1 font-mono text-base font-semibold text-foreground">
+                            {formatUsd(spend.totals.uncachedCostUsd)}
+                          </div>
+                          <div className="mt-0.5 font-mono text-2xs text-success">
+                            <T>
+                              Saved: <Var>{formatUsd(spend.totals.cacheSavingsUsd)}</Var>
+                            </T>
+                          </div>
+                        </div>
+                      </div>
+
+                      {spend.families.length > 0 ? (
+                        <div className="space-y-1.5">
+                          <div className="text-xs font-semibold text-muted-foreground">
+                            <T>By Provider Family</T>
+                          </div>
+                          <div className="grid gap-2 sm:grid-cols-3">
+                            {spend.families.map((fam) => (
+                              <div
+                                key={fam.family}
+                                className="rounded-lg border border-border/70 bg-card/50 p-2.5 text-xs"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                                    {renderSpendFamilyIcon(fam.family)}
+                                    <span>{fam.label}</span>
+                                  </span>
+                                  <span className="font-mono font-semibold text-foreground">
+                                    {formatUsd(fam.costUsd)}
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex items-center justify-between gap-2 font-mono text-2xs text-muted-foreground">
+                                  <span>{formatTokens(fam.totalTokens)}</span>
+                                  <span>{formatBlendedPerMillion(fam.blendedPerMillionUsd)}</span>
+                                </div>
+                                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className={cn(
+                                      "h-full rounded-full",
+                                      spendFamilyBarColor(fam.family),
+                                    )}
+                                    style={{
+                                      width: `${Math.max(2, Math.min(100, fam.sharePct))}%`,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {spend.daily.length > 0 ? (
+                        <div className="rounded-lg border border-border/70 bg-card/50 p-3">
+                          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-foreground">
+                              <T>Daily API Spend</T>
+                            </span>
+                            <div className="flex items-center gap-3 text-2xs text-muted-foreground">
+                              {(["gemini", "gpt", "claude"] as const).map((fam) => (
+                                <span key={fam} className="inline-flex items-center gap-1">
+                                  <span
+                                    className={cn("size-2 rounded-xs", spendFamilyBarColor(fam))}
+                                  />
+                                  <span>
+                                    {fam === "gemini"
+                                      ? gt`Gemini`
+                                      : fam === "gpt"
+                                        ? gt`GPT`
+                                        : gt`Claude`}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          {(() => {
+                            const maxDayCost = Math.max(
+                              ...spend.daily.map((row) => row.costUsd),
+                              0.01,
+                            );
+                            const dense = spend.daily.length > 10;
+                            const labelStep = dense ? Math.ceil(spend.daily.length / 6) : 1;
+                            return (
+                              <div className="flex h-32 items-end gap-1 pt-2">
+                                {spend.daily.map((row, idx) => {
+                                  const totalPct = (row.costUsd / maxDayCost) * 100;
+                                  const showLabel =
+                                    !dense ||
+                                    idx === 0 ||
+                                    idx === spend.daily.length - 1 ||
+                                    idx % labelStep === 0;
+                                  const rawSegments: ReadonlyArray<{
+                                    readonly family: AgySpendFamily;
+                                    readonly cost: number;
+                                  }> = [
+                                    { family: "gemini", cost: row.byFamily.gemini },
+                                    { family: "gpt", cost: row.byFamily.gpt },
+                                    { family: "claude", cost: row.byFamily.claude },
+                                    { family: "other", cost: row.byFamily.other },
+                                  ];
+                                  const segments = rawSegments.filter((seg) => seg.cost > 0);
+                                  return (
+                                    <Tooltip key={row.day}>
+                                      <TooltipTrigger
+                                        render={
+                                          <div className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1">
+                                            {!dense && row.costUsd > 0 ? (
+                                              <span className="truncate font-mono text-3xs text-muted-foreground">
+                                                {formatCompactUsd(row.costUsd)}
+                                              </span>
+                                            ) : null}
+                                            <div className="flex w-full flex-1 items-end">
+                                              <div
+                                                className="flex w-full flex-col-reverse overflow-hidden rounded-t-sm bg-muted/40"
+                                                style={{
+                                                  height:
+                                                    row.costUsd > 0
+                                                      ? `${Math.max(4, totalPct)}%`
+                                                      : "2px",
+                                                }}
+                                              >
+                                                {segments.map((seg) => (
+                                                  <div
+                                                    key={seg.family}
+                                                    className={cn(
+                                                      "w-full",
+                                                      spendFamilyBarColor(seg.family),
+                                                    )}
+                                                    style={{
+                                                      height: `${(seg.cost / row.costUsd) * 100}%`,
+                                                    }}
+                                                  />
+                                                ))}
+                                              </div>
+                                            </div>
+                                            <span className="h-3.5 truncate font-mono text-3xs text-muted-foreground">
+                                              {showLabel ? formatDayShort(row.day) : ""}
+                                            </span>
+                                          </div>
+                                        }
+                                      />
+                                      <TooltipPopup>
+                                        {gt`${formatDayShort(row.day)}: ${formatUsd(row.costUsd)} (${formatTokens(row.totalTokens)} tokens)`}
+                                      </TooltipPopup>
+                                    </Tooltip>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      ) : null}
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold text-muted-foreground">
+                          <span>
+                            <T>By Model</T>
+                          </span>
+                          <span className="font-mono text-2xs font-normal">
+                            {spend.sinceDay} → {spend.untilDay} ({spend.timeZone})
+                          </span>
+                        </div>
+                        {spend.models.length === 0 ? (
+                          <div className="rounded-lg border border-dashed border-border/70 bg-muted/20 p-4 text-center text-xs text-muted-foreground">
+                            <T>No token usage recorded in this time window.</T>
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {(() => {
+                              const maxModelCost = Math.max(
+                                ...spend.models.map((m) => m.costUsd),
+                                0.0001,
+                              );
+                              return spend.models.map((item) => {
+                                const widthPct =
+                                  item.costUsd > 0
+                                    ? Math.max(2, (item.costUsd / maxModelCost) * 100)
+                                    : 0;
+                                return (
+                                  <div
+                                    key={`${item.family}:${item.model}`}
+                                    className="rounded-md border border-border/60 bg-card/50 px-2.5 py-2 text-xs"
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex min-w-0 items-center gap-1.5">
+                                        {renderSpendFamilyIcon(item.family)}
+                                        <span className="truncate font-mono font-medium text-foreground">
+                                          {item.model}
+                                        </span>
+                                        {item.costSource === "unpriced" ? (
+                                          <Badge size="sm" variant="secondary">
+                                            <T>Unpriced</T>
+                                          </Badge>
+                                        ) : null}
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-3 font-mono text-2xs">
+                                        <span className="text-muted-foreground">
+                                          {formatTokens(item.totalTokens)}
+                                        </span>
+                                        <span className="text-muted-foreground">
+                                          {formatBlendedPerMillion(item.blendedPerMillionUsd)}
+                                        </span>
+                                        <span className="min-w-16 text-right text-xs font-semibold text-foreground">
+                                          {formatUsd(item.costUsd)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-muted">
+                                      <div
+                                        className={cn(
+                                          "h-full rounded-full",
+                                          spendFamilyBarColor(item.family),
+                                        )}
+                                        style={{ width: `${widthPct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              });
+                            })()}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="text-2xs text-muted-foreground">
+                        <T>
+                          Prices auto-sync from the live LiteLLM API pricing table and reflect
+                          cached vs. uncached input/output token rates across all AGY profiles,
+                          Codex, and Claude sessions.
+                        </T>
+                        {spend.totals.unpricedRecords > 0 ? (
+                          <span className="ml-1 text-warning">
+                            <T>
+                              (<Var>{spend.totals.unpricedRecords}</Var> calls had no matching
+                              rate.)
+                            </T>
+                          </span>
+                        ) : null}
+                      </div>
+                    </>
+                  )}
                 </div>
               ) : null}
 
@@ -1420,6 +2327,14 @@ export function AgyHarnessControl() {
                             const isRemoving = busyAction === `remove:${rowKey}`;
                             const isWarmingRow = busyAction === `warmup:${key}:${row.name}`;
                             const hasError = Boolean(row.error);
+                            const resetCredits = key === "codex" ? row.reset_credits : undefined;
+                            const resetCreditCount = resetCredits?.available_count ?? 0;
+                            const resetExpiryLabel = formatResetExpiry(
+                              resetCredits?.next_expires_at,
+                            );
+                            const isConfirmingReset =
+                              key === "codex" && confirmResetCreditProfile === row.name;
+                            const isRedeemingReset = busyAction === `reset-credit:${row.name}`;
                             return (
                               <div
                                 key={rowKey}
@@ -1454,6 +2369,34 @@ export function AgyHarnessControl() {
                                         </T>
                                       </Badge>
                                     ))}
+                                    {resetCreditCount > 0 ? (
+                                      <Tooltip>
+                                        <TooltipTrigger
+                                          render={
+                                            <span className="inline-flex items-center gap-1 rounded-full border border-success/35 bg-success/10 px-2 py-0.5 text-2xs font-medium text-success">
+                                              <RotateCcwIcon className="size-3 shrink-0" />
+                                              <span>
+                                                {resetCreditCount === 1
+                                                  ? gt`1 reset credit`
+                                                  : gt`${resetCreditCount} reset credits`}
+                                              </span>
+                                            </span>
+                                          }
+                                        />
+                                        <TooltipPopup>
+                                          {[
+                                            resetCredits?.next_title ||
+                                              gt`ChatGPT usage reset credit`,
+                                            resetCredits?.next_description || null,
+                                            resetExpiryLabel
+                                              ? gt`Expires ${resetExpiryLabel}`
+                                              : null,
+                                          ]
+                                            .filter(Boolean)
+                                            .join(" · ")}
+                                        </TooltipPopup>
+                                      </Tooltip>
+                                    ) : null}
                                     {hasError ? (
                                       <Badge size="sm" variant="destructive">
                                         <T>Not working</T>
@@ -1527,15 +2470,73 @@ export function AgyHarnessControl() {
                                           </Button>
                                         </>
                                       ) : (
-                                        <Button
-                                          size="sm"
-                                          variant={isActive ? "secondary" : "default"}
-                                          disabled={busyAction !== null}
-                                          onClick={() => void handleSwitchAccount(row.name, "gpt")}
-                                        >
-                                          {isActive ? <CheckIcon className="size-3.5" /> : null}
-                                          <span>{isActive ? gt`Re-apply` : gt`Use account`}</span>
-                                        </Button>
+                                        <>
+                                          <Button
+                                            size="sm"
+                                            variant={isActive ? "secondary" : "default"}
+                                            disabled={busyAction !== null}
+                                            onClick={() =>
+                                              void handleSwitchAccount(row.name, "gpt")
+                                            }
+                                          >
+                                            {isActive ? <CheckIcon className="size-3.5" /> : null}
+                                            <span>{isActive ? gt`Re-apply` : gt`Use account`}</span>
+                                          </Button>
+                                          {resetCreditCount > 0 ? (
+                                            isConfirmingReset ? (
+                                              <div className="flex items-center gap-1">
+                                                <Button
+                                                  size="xs"
+                                                  variant="default"
+                                                  disabled={busyAction !== null}
+                                                  onClick={() =>
+                                                    void handleConsumeResetCredit(
+                                                      row.name,
+                                                      resetCredits?.next_credit_id,
+                                                    )
+                                                  }
+                                                >
+                                                  {isRedeemingReset ? (
+                                                    <Loader2Icon className="size-3 animate-spin" />
+                                                  ) : (
+                                                    <RotateCcwIcon className="size-3" />
+                                                  )}
+                                                  <span>
+                                                    {isRedeemingReset
+                                                      ? gt`Resetting…`
+                                                      : gt`Confirm reset`}
+                                                  </span>
+                                                </Button>
+                                                <Button
+                                                  size="xs"
+                                                  variant="ghost"
+                                                  disabled={busyAction !== null}
+                                                  onClick={() => setConfirmResetCreditProfile(null)}
+                                                >
+                                                  <T>Cancel</T>
+                                                </Button>
+                                              </div>
+                                            ) : (
+                                              <Button
+                                                size="xs"
+                                                variant={
+                                                  resetCredits?.limit_reached
+                                                    ? "default"
+                                                    : "outline"
+                                                }
+                                                disabled={busyAction !== null}
+                                                onClick={() =>
+                                                  setConfirmResetCreditProfile(row.name)
+                                                }
+                                              >
+                                                <RotateCcwIcon className="size-3" />
+                                                <span>
+                                                  <T>Reset usage</T>
+                                                </span>
+                                              </Button>
+                                            )
+                                          ) : null}
+                                        </>
                                       )}
                                       <Button
                                         size="xs"
@@ -1642,7 +2643,7 @@ export function AgyHarnessControl() {
                         </T>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
                       {[0, 5, 10, 15, 20].map((pct) => (
                         <Button
                           key={pct}
@@ -1740,9 +2741,9 @@ export function AgyHarnessControl() {
                             return (
                               <div
                                 key={`${queueSection.family}:${name}`}
-                                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2"
+                                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2 max-sm:flex-wrap"
                               >
-                                <div className="flex min-w-0 items-center gap-2.5">
+                                <div className="flex min-w-0 items-center gap-2.5 max-sm:flex-wrap">
                                   <span className="font-mono text-xs text-muted-foreground">
                                     #{idx + 1}
                                   </span>
@@ -1805,8 +2806,8 @@ export function AgyHarnessControl() {
           </DialogPanel>
 
           <DialogFooter>
-            <div className="flex w-full items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>
+            <div className="flex w-full items-center justify-between gap-2 text-xs text-muted-foreground max-sm:justify-end max-sm:pb-safe">
+              <span className="max-sm:hidden">
                 <T>
                   In chat: <code>/limits</code> · <code>/account &lt;name&gt;</code> ·{" "}
                   <code>/drain</code>

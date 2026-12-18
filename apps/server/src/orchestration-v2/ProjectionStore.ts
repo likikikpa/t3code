@@ -234,7 +234,9 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "updatedAt"
   | "limitRecovery"
   | "snoozedUntil"
->;
+> & {
+  readonly lastErrorCode?: string | null | undefined;
+};
 
 export type ProjectionThreadPullRequests = Pick<
   OrchestrationV2AppThread,
@@ -6084,6 +6086,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 )
                 AND (
                   ${booleanInt(options.autoResume)}
+                  OR json_extract(item.payload_json, '$.failure.code') = 'agy_account_switched'
                   OR (${booleanInt(options.snooze)} AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)}))
                 )
                 -- A subagent of a settled, archived or deleted parent is abandoned work.
@@ -6118,6 +6121,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             id: thread.id,
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
+            lastErrorCode: item.type === "error" ? (item.failure.code ?? null) : null,
             usageLimitResetAt: summary.usageLimitResetAt,
             latestRunId: RunId.make(row.run_id),
             latestRunCompletedAt:

@@ -12719,4 +12719,177 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
     );
   });
+
+  it.effect(
+    "passes sessionAccountId to onUsageLimits, suppresses ticks while authReloadPending, and ignores authReload when disk matches session",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig(
+          "agy-auth-reload-session-account",
+        ).pipe(Effect.orDie);
+        const authReload = yield* PubSub.unbounded<void>();
+        const diskAccountRef = yield* Ref.make<string | null>("acct-old");
+        const firstTickReceived = yield* Deferred.make<void>();
+        const allowSecondTick = yield* Deferred.make<void>();
+        const receivedAccountIds: Array<string | null | undefined> = [];
+
+        const nativeThreadId = "native-agy-reload";
+        const nativeTurnId = "turn-agy-reload";
+        const transcript = makeCodexReplayTranscript({
+          scenario: "agy-auth-reload-session-account",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Hello." }),
+            {
+              type: "emit_inbound",
+              label: "first-rate-limit-tick",
+              frame: {
+                method: "account/rateLimits/updated",
+                params: {
+                  rateLimits: {
+                    limitId: "codex",
+                    primary: { usedPercent: 98, resetsAt: 2000100000, windowDurationMins: 300 },
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "second-rate-limit-tick",
+              frame: {
+                method: "account/rateLimits/updated",
+                params: {
+                  rateLimits: {
+                    limitId: "codex",
+                    primary: { usedPercent: 100, resetsAt: 2000100000, windowDurationMins: 300 },
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "turn/completed",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: { id: nativeTurnId, status: "completed", items: [], error: null },
+                },
+              },
+            },
+          ],
+        });
+
+        const driver = yield* CodexReplay.makeReplayDriver(withConfigReads(transcript), {
+          beforeEmitInbound: (entry) =>
+            entry.label === "second-rate-limit-tick"
+              ? Deferred.await(allowSecondTick)
+              : Effect.void,
+        });
+        const clientFactory: CodexAdapterV2.CodexAppServerClientFactoryShape = {
+          open: (openInput) =>
+            Layer.build(CodexReplay.layerReplayWithDriver(driver)).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterOpenSessionError({
+                    driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+                    providerSessionId: openInput.providerSessionId,
+                    cause,
+                  }),
+              ),
+              Effect.flatMap((context) =>
+                Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context)),
+              ),
+            ),
+        };
+        const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+          instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          settings: DEFAULT_CODEX_SETTINGS,
+          environment: {},
+          clientFactory,
+          readCurrentAccountId: Ref.get(diskAccountRef),
+          authReload: Stream.fromPubSub(authReload),
+          onUsageLimits: (_update, meta) =>
+            Effect.sync(() => {
+              receivedAccountIds.push(meta?.sessionAccountId);
+            }).pipe(Effect.andThen(Deferred.succeed(firstTickReceived, undefined))),
+          digest: yield* Digest.Digest,
+          fileSystem,
+          idAllocator,
+          serverConfig,
+          continuationRequests: { offer: () => Effect.void },
+          watchCommandStops: () => Effect.void,
+        });
+
+        const threadId = ThreadId.make("thread-agy-reload");
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session:codex:acct:acct-old"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        const sessionEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const eventsFiber = yield* runtime.events.pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              sessionEvents.push(event);
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        const turnInput = makeCodexTestTurnInput({
+          threadId,
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-agy-reload"),
+          text: "Hello.",
+        });
+        yield* runtime.startTurn(turnInput);
+
+        // Wait for the first rate-limit tick while the turn is active.
+        yield* Deferred.await(firstTickReceived);
+        assert.deepEqual(receivedAccountIds, ["acct-old"]);
+
+        // An authReload while disk STILL matches `acct-old` must be ignored (not mark reload pending).
+        yield* PubSub.publish(authReload, undefined);
+        yield* Effect.yieldNow;
+
+        // Now disk switches to `acct-new` and authReload fires while the turn is still active.
+        yield* Ref.set(diskAccountRef, "acct-new");
+        yield* PubSub.publish(authReload, undefined);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        // Allow the second rate-limit tick + turn/completed to arrive; the second tick must be suppressed
+        // because authReloadPending is set, and the session must stop cleanly right after turn/completed.
+        yield* Deferred.succeed(allowSecondTick, undefined);
+        yield* Fiber.join(eventsFiber);
+
+        assert.deepEqual(receivedAccountIds, ["acct-old"]);
+        assert.isTrue(
+          sessionEvents.some(
+            (event) =>
+              event.type === "provider_session.updated" &&
+              event.providerSession.status === "stopped",
+          ),
+          "expected session to emit stopped once active turn drained after authReload",
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
 });

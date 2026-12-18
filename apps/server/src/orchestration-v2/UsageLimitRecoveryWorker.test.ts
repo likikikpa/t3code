@@ -104,4 +104,151 @@ describe("limitRecoveryCommand arming", () => {
     const arm = limitRecoveryCommand(thread, true, nowMs);
     assert.equal(arm?.type, "thread.metadata.update");
   });
+
+  it("auto-arms agy_account_switched without snoozing even when global autoResume is false", () => {
+    const failedAt = DateTime.makeUnsafe(nowMs - 500);
+    const resetAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs + 2_000));
+    const thread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+      ...failedThread(500, -2_000),
+      latestRunCompletedAt: failedAt,
+      updatedAt: failedAt,
+      usageLimitResetAt: resetAt,
+      lastErrorCode: "agy_account_switched",
+    };
+    const arm = limitRecoveryCommand(thread, false, nowMs, true);
+    assert.equal(arm?.type, "thread.metadata.update");
+    if (arm?.type === "thread.metadata.update") {
+      assert.deepEqual(arm.limitRecovery, {
+        runId: thread.latestRunId!,
+        resetAt,
+        autoResume: true,
+        snooze: false,
+      });
+    }
+
+    const armedThread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+      ...thread,
+      limitRecovery: {
+        runId: thread.latestRunId!,
+        resetAt,
+        autoResume: true,
+      },
+    };
+    const resume = limitRecoveryCommand(armedThread, false, nowMs + 2_500, true);
+    assert.equal(resume?.type, "message.dispatch");
+  });
+
+  it.effect(
+    "wakes fast for agy_account_switched to arm and resume near resetAt instead of waiting 10s",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-07-01T09:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const dispatched = yield* Queue.unbounded<{
+          readonly atMs: number;
+          readonly text: string;
+        }>();
+        let armed = false;
+        let activeCandidate: ProjectionStore.ProjectionLimitRecoveryCandidate | null = null;
+
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () =>
+                  Effect.succeed(activeCandidate ? [activeCandidate] : []),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command) =>
+                  Clock.currentTimeMillis.pipe(
+                    Effect.flatMap((atMs) =>
+                      command.type === "message.dispatch"
+                        ? Queue.offer(dispatched, {
+                            atMs: atMs - startMs,
+                            text: command.text,
+                          }).pipe(
+                            Effect.tap(() =>
+                              Effect.sync(() => {
+                                activeCandidate = null;
+                              }),
+                            ),
+                          )
+                        : Effect.void,
+                    ),
+                    Effect.as({} as never),
+                  ),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events),
+                autoArmLimitRecovery: (input) =>
+                  Effect.sync(() => {
+                    armed = true;
+                    if (activeCandidate) {
+                      activeCandidate = {
+                        ...activeCandidate,
+                        limitRecovery: {
+                          runId: input.limitRecovery.runId,
+                          resetAt: input.limitRecovery.resetAt,
+                          autoResume: input.limitRecovery.autoResume ?? false,
+                        },
+                      };
+                    }
+                  }),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  autoResumeLimitedThreads: false,
+                  snoozeLimitedThreads: false,
+                } as never),
+                streamChanges: Stream.never,
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // Initial startup sweep runs at t=0 and goes idle.
+          yield* TestClock.adjust("1 second");
+          const failedAt = DateTime.makeUnsafe(startMs + 1_000);
+          const resetAt = DateTime.formatIso(DateTime.makeUnsafe(startMs + 3_000));
+          activeCandidate = {
+            id: ThreadId.make("thread:agy-switched"),
+            status: "failed",
+            lastErrorClass: "usage_limit",
+            lastErrorCode: "agy_account_switched",
+            usageLimitResetAt: resetAt,
+            latestRunId: RunId.make("run:agy-switched"),
+            latestRunCompletedAt: failedAt,
+            updatedAt: failedAt,
+            archivedAt: null,
+            settledOverride: null,
+            pendingRuntimeRequest: null,
+            limitRecovery: null,
+            snoozedUntil: null,
+          };
+          yield* Queue.offer(events, {
+            type: "turn-item.updated",
+            payload: {
+              type: "error",
+              failure: {
+                class: "usage_limit",
+                code: "agy_account_switched",
+                message: "Switched to acc2.",
+                resetAt,
+              },
+            },
+          } as never);
+
+          // Advance 2.5 seconds (well before the 5s Scheduler tick!): fast wakeups arm & resume!
+          yield* TestClock.adjust("2500 millis");
+          assert.isTrue(armed);
+          const resume = yield* Queue.take(dispatched);
+          assert.equal(resume.text, "Continue where you left off.");
+          assert.isBelow(resume.atMs, 3_500);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

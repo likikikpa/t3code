@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
+import * as PubSub from "effect/PubSub";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -77,6 +78,12 @@ import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import { triggerAgyCodexFailover } from "../../agy/failover.ts";
+import {
+  parsePinnedCodexProfile,
+  prepareAgyCodexShadowHome,
+  readCodexAuthAccountId,
+} from "../../agy/threadAccounts.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
@@ -263,6 +270,28 @@ export const CodexDriver: ProviderDriver<
         Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)),
       );
 
+    // The auth.json directory. Auth overlays use effectiveHomePath; the continuation key would
+    // conflate them with shared homes.
+    const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
+    const readCurrentAccountId = readCodexAuthAccountId({
+      fileSystem,
+      path: pathService,
+      authDir: accountKey,
+    });
+    const authReload = yield* PubSub.unbounded<void>();
+    const proactiveFailoverInFlight = new Set<string>();
+    const usesSharedCodexHome =
+      homeLayout.mode === "direct" &&
+      (homeLayout.effectiveHomePath === undefined ||
+        homeLayout.effectiveHomePath === homeLayout.sharedHomePath);
+    const reloadAfterAgySwitch = Effect.suspend(() =>
+      codexHelper.invalidateAll.pipe(
+        Effect.andThen(PubSub.publish(authReload, undefined)),
+        Effect.andThen(Effect.forkDetach(snapshot.refresh.pipe(Effect.ignoreCause({ log: true })))),
+        Effect.ignoreCause({ log: true }),
+      ),
+    );
+
     const orchestrationAdapter = yield* createCodexAdapterV2(
       {
         instanceId,
@@ -273,11 +302,103 @@ export const CodexDriver: ProviderDriver<
         config: homeConfig,
       },
       {
-        onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+        ...(usesSharedCodexHome
+          ? {
+              readCurrentAccountId,
+              resolveSessionRuntime: (providerSessionId) => {
+                const pinnedProfile = parsePinnedCodexProfile(providerSessionId);
+                if (!pinnedProfile) {
+                  return Effect.undefined;
+                }
+                return prepareAgyCodexShadowHome({
+                  sharedHomePath: homeLayout.sharedHomePath,
+                  continuationKey: homeLayout.continuationKey,
+                  profile: pinnedProfile,
+                  env: processEnv,
+                }).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, pathService),
+                  Effect.map((shadowLayout) => ({
+                    config: {
+                      ...effectiveConfig,
+                      homePath: shadowLayout.effectiveHomePath ?? "",
+                      launchArgs: codexHomeLaunchArgs(pathService, shadowLayout, config.launchArgs),
+                    } satisfies CodexSettings,
+                    environment: processEnv,
+                    pinnedProfile,
+                  })),
+                );
+              },
+            }
+          : {}),
+        onUsageLimits: (update, meta) =>
+          snapshot.applyUsageLimits(update).pipe(
+            Effect.tap(() => {
+              if (!usesSharedCodexHome || !update.windows || update.windows.length === 0) {
+                return Effect.void;
+              }
+              // Always attribute rate-limit updates to the account that this codex app-server opened
+              // with, never ~/.codex/auth.json on disk (which may already have switched to the next
+              // healthy account while an older server finishes in-flight sibling turns).
+              const sessionAccountId = meta?.sessionAccountId ?? null;
+              if (!sessionAccountId) {
+                return Effect.void;
+              }
+              let minRemainingPct: number | null = null;
+              let resetAt: string | null = null;
+              for (const window of update.windows) {
+                const remainingPct = Math.max(0, Math.min(100, 100 - window.usedPercent));
+                if (minRemainingPct === null || remainingPct < minRemainingPct) {
+                  minRemainingPct = remainingPct;
+                  resetAt = window.resetsAt ?? null;
+                }
+              }
+              // Pre-filter to <= 25% so routine usage ticks do not spawn `agy`; `agy` enforces the live `cutoff_pct`.
+              if (minRemainingPct === null || minRemainingPct > 25) {
+                return Effect.void;
+              }
+              if (proactiveFailoverInFlight.has(sessionAccountId)) {
+                return Effect.void;
+              }
+              proactiveFailoverInFlight.add(sessionAccountId);
+              return triggerAgyCodexFailover({
+                reason: "usage_limit_cutoff",
+                remainingPct: minRemainingPct,
+                resetAt,
+                force: false,
+                sessionAccountId,
+              }).pipe(
+                Effect.flatMap((result) => (result.switched ? reloadAfterAgySwitch : Effect.void)),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    proactiveFailoverInFlight.delete(sessionAccountId);
+                  }),
+                ),
+                Effect.ignoreCause({ log: true }),
+                Effect.forkDetach,
+                Effect.asVoid,
+              );
+            }),
+          ),
+        ...(usesSharedCodexHome
+          ? {
+              onUsageLimitReached: ({ message, resetAt, sessionAccountId }) =>
+                triggerAgyCodexFailover({
+                  reason: message || "usage_limit",
+                  resetAt,
+                  force: true,
+                  sessionAccountId: sessionAccountId ?? null,
+                }).pipe(
+                  Effect.tap((result) => (result.switched ? reloadAfterAgySwitch : Effect.void)),
+                  Effect.catchCause(() => Effect.undefined),
+                ),
+            }
+          : {}),
         models: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((value) => value.models),
         ),
         compatibility: installation.compatibility,
+        authReload: Stream.fromPubSub(authReload),
       },
     ).pipe(
       Effect.mapError(
@@ -351,9 +472,6 @@ export const CodexDriver: ProviderDriver<
           }),
       ),
     );
-    // The auth.json directory. Auth overlays use effectiveHomePath; the continuation key would
-    // conflate them with shared homes.
-    const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
     const auth = yield* makeCodexCliAuth({
       instanceId,
       credentialKey: `codex:${accountKey}`,
@@ -364,6 +482,7 @@ export const CodexDriver: ProviderDriver<
         environment: processEnv,
       },
       onChanged: codexHelper.invalidateAll.pipe(
+        Effect.andThen(PubSub.publish(authReload, undefined)),
         Effect.andThen(snapshot.refresh),
         Effect.ignoreCause({ log: true }),
       ),
@@ -491,6 +610,7 @@ export const CodexDriver: ProviderDriver<
         Stream.debounce(Duration.millis(250)),
         Stream.runForEach(() =>
           codexHelper.invalidateAll.pipe(
+            Effect.andThen(PubSub.publish(authReload, undefined)),
             Effect.andThen(snapshot.refresh),
             Effect.ignoreCause({ log: true }),
           ),

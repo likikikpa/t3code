@@ -93,6 +93,12 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import {
+  makePinnedCodexSessionId,
+  makeSharedCodexAccountSessionId,
+  readPinnedCodexAccountForThread,
+  readSharedCodexAccountIdForSession,
+} from "../agy/threadAccounts.ts";
 import { modelSwitchSince } from "./modelSwitch.ts";
 import {
   contextBoundaryOrdinal,
@@ -1911,18 +1917,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly threadId: ThreadId;
   }) =>
     input.adapter.getCapabilities().pipe(
-      Effect.flatMap((capabilities) =>
-        capabilities.sessions.supportsMultipleProviderThreadsPerSession
-          ? Effect.succeed(
-              idAllocator.derive.providerSession({
-                providerInstanceId: input.providerInstanceId,
-              }),
-            )
-          : idAllocator.allocate.providerSession({
-              providerInstanceId: input.providerInstanceId,
-              threadId: input.threadId,
-            }),
-      ),
+      Effect.flatMap((capabilities) => {
+        if (!capabilities.sessions.supportsMultipleProviderThreadsPerSession) {
+          return idAllocator.allocate.providerSession({
+            providerInstanceId: input.providerInstanceId,
+            threadId: input.threadId,
+          });
+        }
+        const baseSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: input.providerInstanceId,
+        });
+        if (input.adapter.driver === "codex") {
+          return readPinnedCodexAccountForThread({
+            fileSystem,
+            path,
+            threadId: input.threadId,
+          }).pipe(
+            Effect.flatMap((pinnedProfile) =>
+              pinnedProfile !== null
+                ? Effect.succeed(makePinnedCodexSessionId(baseSessionId, pinnedProfile))
+                : readSharedCodexAccountIdForSession({ fileSystem, path }).pipe(
+                    Effect.map((accountId) =>
+                      accountId !== null
+                        ? makeSharedCodexAccountSessionId(baseSessionId, accountId)
+                        : baseSessionId,
+                    ),
+                  ),
+            ),
+          );
+        }
+        return Effect.succeed(baseSessionId);
+      }),
     );
 
   const makeEvent =
@@ -3254,6 +3279,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(mapQueuedStartError));
       const providerSessionId =
         (!canResumeAcrossInstances &&
+        queuedProviderThread.driver !== "codex" &&
         queuedProviderThread.providerSessionId !== null &&
         !switchPlan?.releaseProviderSessionIds.includes(queuedProviderThread.providerSessionId)
           ? queuedProviderThread.providerSessionId
@@ -7350,7 +7376,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         input.modelSelection.instanceId,
       ).find((candidate) => candidate.id !== providerThread.id);
       const targetProviderSessionId =
-        existingTargetProviderThread?.providerSessionId ??
+        (targetAdapter.driver !== "codex"
+          ? existingTargetProviderThread?.providerSessionId
+          : undefined) ??
         (yield* mapDispatchError(input.command)(
           providerSessionIdFor({
             adapter: targetAdapter,
@@ -9162,7 +9190,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       const providerSessionId =
-        reusableProviderThread?.providerSessionId ??
+        (adapter.driver !== "codex" ? reusableProviderThread?.providerSessionId : undefined) ??
         (yield* mapDispatchError(command)(
           providerSessionIdFor({
             adapter,
@@ -9216,6 +9244,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : {
               ...reusableProviderThread,
               providerSessionId,
+              status:
+                reusableProviderThread.providerSessionId === providerSessionId
+                  ? reusableProviderThread.status
+                  : "not_loaded",
               lastRunOrdinal: ordinal,
               handoffIds: appendContextHandoffId(
                 reusableProviderThread.handoffIds,
@@ -9611,7 +9643,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0]
         : activeProviderThread;
     const providerSessionId =
-      (canResumeAcrossInstances ? undefined : targetProviderThread?.providerSessionId) ??
+      (canResumeAcrossInstances || adapter.driver === "codex"
+        ? undefined
+        : targetProviderThread?.providerSessionId) ??
       (yield* mapDispatchError(command)(
         providerSessionIdFor({
           adapter,

@@ -2,20 +2,21 @@
 // and step-by-step account drain controls to T3 Code.
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodePath from "node:path";
 
 import {
+  AuthDiagnosticsReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   ProviderDriverKind,
   ProviderInstanceId,
+  UsageDay,
   type AuthEnvironmentScope,
+  type UsageBucket,
+  type UsageSummary,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { enumerateDays } from "@t3tools/shared/usageFormat";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -29,6 +30,15 @@ import {
   failEnvironmentScopeRequired,
 } from "../auth/http.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageService from "../usage/UsageService.ts";
+
+import { buildAgyCommandInvocation, resolveAgyBinary } from "./command.ts";
+
+export {
+  buildAgyCommandInvocation,
+  resolveAgyBinary,
+  type ResolvedAgyInvocation,
+} from "./command.ts";
 
 const NO_STORE = { "cache-control": "no-store" } as const;
 const AGY_PROVIDER_INSTANCE_ID = ProviderInstanceId.make("agy-harness");
@@ -40,129 +50,6 @@ class AgyCommandError extends Schema.TaggedError<
 >()("AgyCommandError", {
   message: Schema.String,
 }) {}
-
-export interface ResolvedAgyInvocation {
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
-}
-
-function findExecutableOnPath(
-  names: ReadonlyArray<string>,
-  env: NodeJS.ProcessEnv = process.env,
-  pathDelimiter: string = NodePath.delimiter,
-): string | null {
-  const pathValue = env.PATH ?? env.Path ?? "";
-  if (!pathValue) return null;
-  for (const dir of pathValue.split(pathDelimiter)) {
-    const trimmed = dir.trim().replace(/^"|"$/g, "");
-    if (!trimmed) continue;
-    for (const name of names) {
-      const candidate = NodePath.join(trimmed, name);
-      try {
-        if (NodeFS.existsSync(candidate)) {
-          return candidate;
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return null;
-}
-
-function resolveWindowsPython(env: NodeJS.ProcessEnv = process.env): {
-  readonly command: string;
-  readonly prefixArgs: ReadonlyArray<string>;
-} {
-  const envPy = env.AGY_PYTHON?.trim();
-  if (envPy) {
-    return { command: envPy, prefixArgs: [] };
-  }
-  const pyExe = findExecutableOnPath(["python.exe", "python3.exe"], env, ";");
-  if (pyExe) {
-    return { command: pyExe, prefixArgs: [] };
-  }
-  const pyLauncher = findExecutableOnPath(["py.exe"], env, ";");
-  if (pyLauncher) {
-    return { command: pyLauncher, prefixArgs: ["-3"] };
-  }
-  return { command: "python", prefixArgs: [] };
-}
-
-function resolveAgyBinary(
-  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
-): string | null {
-  const envBin = process.env.AGY_BIN?.trim();
-  const home = NodeOS.homedir();
-  const moduleDir = typeof import.meta.dirname === "string" ? import.meta.dirname : null;
-  const workspaceParents = moduleDir
-    ? [
-        // When nested at <agy-harness>/packages/t3code/apps/server/dist
-        NodePath.resolve(moduleDir, "..", "..", "..", "..", "..", "agy"),
-        // When nested at <agy-harness>/packages/t3code/apps/server/src/agy
-        NodePath.resolve(moduleDir, "..", "..", "..", "..", "..", "..", "agy"),
-      ]
-    : [];
-  const candidates =
-    platform === "win32"
-      ? [
-          ...(envBin ? [envBin] : []),
-          ...workspaceParents,
-          NodePath.join(home, "agy-harness", "agy"),
-          NodePath.join(home, ".local", "bin", "agy"),
-          NodePath.join(home, ".local", "bin", "agy.cmd"),
-          NodePath.join(home, "agy-harness", "agy.cmd"),
-        ]
-      : [
-          ...(envBin ? [envBin] : []),
-          ...workspaceParents,
-          NodePath.join(home, ".local", "bin", "agy"),
-          NodePath.join(home, "agy-harness", "agy"),
-          "/usr/local/bin/agy",
-        ];
-  for (const candidate of candidates) {
-    try {
-      if (NodeFS.existsSync(candidate)) {
-        return candidate;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return null;
-}
-
-export function buildAgyCommandInvocation(input: {
-  readonly bin: string;
-  readonly args: ReadonlyArray<string>;
-  readonly platform?: NodeJS.Platform;
-  readonly env?: NodeJS.ProcessEnv;
-}): ResolvedAgyInvocation {
-  const platform = input.platform ?? HostProcess.Platform.defaultValue();
-  const env = input.env ?? process.env;
-  if (platform !== "win32") {
-    return { command: input.bin, args: [...input.args] };
-  }
-
-  const lower = input.bin.toLowerCase();
-  if (lower.endsWith(".exe")) {
-    return { command: input.bin, args: [...input.args] };
-  }
-  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
-    const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim() || "cmd.exe";
-    return { command: comspec, args: ["/d", "/s", "/c", input.bin, ...input.args] };
-  }
-
-  // Bare command name fallback (`"agy"`) when no file path was resolved: let cmd.exe resolve `agy.cmd` on PATH.
-  if (!input.bin.includes("\\") && !input.bin.includes("/") && !lower.endsWith(".py")) {
-    const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim() || "cmd.exe";
-    return { command: comspec, args: ["/d", "/s", "/c", input.bin, ...input.args] };
-  }
-
-  // Extensionless `agy` Python script (or `.py` file): Windows ignores `#!` shebangs, so invoke Python directly.
-  const py = resolveWindowsPython(env);
-  return { command: py.command, args: [...py.prefixArgs, input.bin, ...input.args] };
-}
 
 function terminateChildProcess(
   child: NodeChildProcess.ChildProcess,
@@ -822,6 +709,87 @@ const importCodexRoute = HttpRouter.add(
   }).pipe(Effect.catch((error) => jsonError(error, 502))),
 );
 
+const resetCodexCreditRoute = HttpRouter.add(
+  "POST",
+  "/api/agy/codex/reset-credit",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationOperateScope);
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = (yield* request.json.pipe(Effect.orElseSucceed(() => ({})))) as Record<
+      string,
+      unknown
+    >;
+    const profile = typeof rawBody.profile === "string" ? rawBody.profile.trim() : "";
+    if (!profile) {
+      return yield* HttpServerResponse.json(
+        { error: "Missing profile name" },
+        { status: 400, headers: NO_STORE },
+      );
+    }
+    const creditId = typeof rawBody.creditId === "string" ? rawBody.creditId.trim() : "";
+    const cliArgs = ["reset-credit", profile];
+    if (creditId) {
+      cliArgs.push("--credit-id", creditId);
+    }
+    const data = yield* runAgyT3Command(cliArgs, 45_000);
+    const enriched = yield* enrichWithProviderState(data);
+    return yield* jsonOk(enriched);
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
+const threadAccountRoute = HttpRouter.add(
+  "POST",
+  "/api/agy/thread-account",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthOrchestrationOperateScope);
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = (yield* request.json.pipe(Effect.orElseSucceed(() => ({})))) as Record<
+      string,
+      unknown
+    >;
+    const threadId = typeof rawBody.threadId === "string" ? rawBody.threadId.trim() : "";
+    if (!threadId) {
+      return yield* HttpServerResponse.json(
+        { error: "Missing threadId" },
+        { status: 400, headers: NO_STORE },
+      );
+    }
+    const rawProvider =
+      typeof rawBody.provider === "string" ? rawBody.provider.trim().toLowerCase() : "";
+    const provider =
+      rawProvider === "codex" ||
+      rawProvider === "gpt" ||
+      rawProvider === "openai" ||
+      rawProvider === "chatgpt"
+        ? "codex"
+        : rawProvider === "google" ||
+            rawProvider === "gemini" ||
+            rawProvider === "claude" ||
+            rawProvider === "agy"
+          ? "google"
+          : "";
+    if (!provider) {
+      return yield* HttpServerResponse.json(
+        { error: "Invalid provider (expected 'google' or 'codex')" },
+        { status: 400, headers: NO_STORE },
+      );
+    }
+    const profile =
+      typeof rawBody.profile === "string" && rawBody.profile.trim().length > 0
+        ? rawBody.profile.trim()
+        : null;
+    const cliArgs = ["thread-account", threadId, "--provider", provider];
+    if (profile && profile.toLowerCase() !== "auto") {
+      cliArgs.push("--profile", profile);
+    } else {
+      cliArgs.push("--clear");
+    }
+    const data = yield* runAgyT3Command(cliArgs, 15_000);
+    const enriched = yield* enrichWithProviderState(data);
+    return yield* jsonOk(enriched);
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
 const graphSubagentsRoute = HttpRouter.add(
   "GET",
   "/api/agy/graph/subagents",
@@ -1146,9 +1114,387 @@ const warmupRoute = HttpRouter.add(
   }).pipe(Effect.catch((error) => jsonError(error, 502))),
 );
 
+export type AgySpendFamily = "gemini" | "gpt" | "claude" | "other";
+
+export interface AgySpendFamilySummary {
+  readonly family: AgySpendFamily;
+  readonly label: string;
+  readonly costUsd: number;
+  readonly uncachedCostUsd: number;
+  readonly totalTokens: number;
+  readonly blendedPerMillionUsd: number;
+  readonly sharePct: number;
+}
+
+export interface AgySpendModelSummary {
+  readonly model: string;
+  readonly provider: string;
+  readonly family: AgySpendFamily;
+  readonly costUsd: number;
+  readonly uncachedCostUsd: number;
+  readonly cacheSavingsUsd: number;
+  readonly totalTokens: number;
+  readonly uncachedInputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly cacheCreationTokens: number;
+  readonly outputTokens: number;
+  readonly blendedPerMillionUsd: number;
+  readonly costSource: UsageBucket["costSource"];
+  readonly records: number;
+}
+
+export interface AgySpendDaySummary {
+  readonly day: string;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+  readonly uncachedCostUsd: number;
+  readonly byFamily: Readonly<Record<AgySpendFamily, number>>;
+}
+
+export interface AgySpendResponse {
+  readonly windowDays: number;
+  readonly sinceDay: string;
+  readonly untilDay: string;
+  readonly timeZone: string;
+  readonly updatedAtMs: number;
+  readonly scanDurationMs: number;
+  readonly pricing: UsageSummary["pricing"];
+  readonly today: {
+    readonly day: string;
+    readonly costUsd: number;
+    readonly uncachedCostUsd: number;
+    readonly totalTokens: number;
+  };
+  readonly totals: {
+    readonly costUsd: number;
+    readonly uncachedCostUsd: number;
+    readonly cacheSavingsUsd: number;
+    readonly totalTokens: number;
+    readonly uncachedInputTokens: number;
+    readonly cachedInputTokens: number;
+    readonly cacheCreationTokens: number;
+    readonly outputTokens: number;
+    readonly reasoningTokens: number;
+    readonly blendedPerMillionUsd: number;
+    readonly cacheHitRate: number;
+    readonly records: number;
+    readonly unpricedRecords: number;
+  };
+  readonly families: ReadonlyArray<AgySpendFamilySummary>;
+  readonly models: ReadonlyArray<AgySpendModelSummary>;
+  readonly daily: ReadonlyArray<AgySpendDaySummary>;
+}
+
+const SPEND_FAMILY_LABELS: Readonly<Record<AgySpendFamily, string>> = {
+  gemini: "Gemini",
+  gpt: "OpenAI GPT",
+  claude: "Claude",
+  other: "Other",
+};
+
+function classifySpendFamily(model: string, provider: string): AgySpendFamily {
+  const lower = model.trim().toLowerCase();
+  if (lower.includes("claude") || provider === "claude") return "claude";
+  if (lower.includes("gemini")) return "gemini";
+  if (
+    lower.startsWith("gpt") ||
+    lower.startsWith("o1") ||
+    lower.startsWith("o3") ||
+    lower.startsWith("o4") ||
+    lower.includes("codex") ||
+    provider === "codex"
+  ) {
+    return "gpt";
+  }
+  return "other";
+}
+
+const UTC_DAY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "UTC",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function resolveSpendWindow(daysRaw: number, timeZoneRaw: string | null, nowMs: number) {
+  const windowDays = Math.min(90, Math.max(1, Math.round(daysRaw)));
+  const fallbackTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  let timeZone = timeZoneRaw?.trim() || fallbackTz;
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+  } catch {
+    timeZone = "UTC";
+    formatter = UTC_DAY_FORMATTER;
+  }
+  const untilDayStr = formatter.format(nowMs);
+  const untilNoonUtcMs = Date.parse(`${untilDayStr}T12:00:00Z`);
+  const sinceDayStr = UTC_DAY_FORMATTER.format(untilNoonUtcMs - (windowDays - 1) * 86_400_000);
+  return {
+    windowDays,
+    timeZone,
+    sinceDay: UsageDay.make(sinceDayStr),
+    untilDay: UsageDay.make(untilDayStr),
+  };
+}
+
+export function aggregateAgySpendSummary(
+  summary: UsageSummary,
+  windowDays: number,
+  updatedAtMs: number,
+): AgySpendResponse {
+  let costUsd = 0;
+  let cacheSavingsUsd = 0;
+  let uncachedInputTokens = 0;
+  let cachedInputTokens = 0;
+  let cacheCreationTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  let records = 0;
+  let unpricedRecords = 0;
+
+  let todayCostUsd = 0;
+  let todayUncachedCostUsd = 0;
+  let todayTotalTokens = 0;
+
+  const familyAcc = new Map<
+    AgySpendFamily,
+    { costUsd: number; uncachedCostUsd: number; totalTokens: number }
+  >();
+  const modelAcc = new Map<
+    string,
+    {
+      model: string;
+      provider: string;
+      family: AgySpendFamily;
+      costUsd: number;
+      uncachedCostUsd: number;
+      cacheSavingsUsd: number;
+      totalTokens: number;
+      uncachedInputTokens: number;
+      cachedInputTokens: number;
+      cacheCreationTokens: number;
+      outputTokens: number;
+      costSource: UsageBucket["costSource"];
+      records: number;
+    }
+  >();
+  const dayAcc = new Map<
+    string,
+    {
+      totalTokens: number;
+      costUsd: number;
+      uncachedCostUsd: number;
+      byFamily: Record<AgySpendFamily, number>;
+    }
+  >();
+
+  for (const day of enumerateDays(summary.sinceDay, summary.untilDay)) {
+    dayAcc.set(day, {
+      totalTokens: 0,
+      costUsd: 0,
+      uncachedCostUsd: 0,
+      byFamily: { gemini: 0, gpt: 0, claude: 0, other: 0 },
+    });
+  }
+
+  for (const bucket of summary.buckets) {
+    const bucketTokens =
+      bucket.totals.uncachedInputTokens +
+      bucket.totals.cachedInputTokens +
+      bucket.totals.cacheCreationTokens +
+      bucket.totals.outputTokens;
+    const bucketUncachedCost = bucket.costUsd + bucket.cacheSavingsUsd;
+    const family = classifySpendFamily(bucket.model, bucket.provider);
+
+    costUsd += bucket.costUsd;
+    cacheSavingsUsd += bucket.cacheSavingsUsd;
+    uncachedInputTokens += bucket.totals.uncachedInputTokens;
+    cachedInputTokens += bucket.totals.cachedInputTokens;
+    cacheCreationTokens += bucket.totals.cacheCreationTokens;
+    outputTokens += bucket.totals.outputTokens;
+    reasoningTokens += bucket.totals.reasoningTokens;
+    records += bucket.records;
+    unpricedRecords += bucket.unpricedRecords;
+
+    if (bucket.day === summary.untilDay) {
+      todayCostUsd += bucket.costUsd;
+      todayUncachedCostUsd += bucketUncachedCost;
+      todayTotalTokens += bucketTokens;
+    }
+
+    const fam = familyAcc.get(family) ?? { costUsd: 0, uncachedCostUsd: 0, totalTokens: 0 };
+    fam.costUsd += bucket.costUsd;
+    fam.uncachedCostUsd += bucketUncachedCost;
+    fam.totalTokens += bucketTokens;
+    familyAcc.set(family, fam);
+
+    const modelKey = `${family}:${bucket.model}`;
+    const existingModel = modelAcc.get(modelKey);
+    if (existingModel === undefined) {
+      modelAcc.set(modelKey, {
+        model: bucket.model,
+        provider: bucket.provider,
+        family,
+        costUsd: bucket.costUsd,
+        uncachedCostUsd: bucketUncachedCost,
+        cacheSavingsUsd: bucket.cacheSavingsUsd,
+        totalTokens: bucketTokens,
+        uncachedInputTokens: bucket.totals.uncachedInputTokens,
+        cachedInputTokens: bucket.totals.cachedInputTokens,
+        cacheCreationTokens: bucket.totals.cacheCreationTokens,
+        outputTokens: bucket.totals.outputTokens,
+        costSource: bucket.costSource,
+        records: bucket.records,
+      });
+    } else {
+      existingModel.costUsd += bucket.costUsd;
+      existingModel.uncachedCostUsd += bucketUncachedCost;
+      existingModel.cacheSavingsUsd += bucket.cacheSavingsUsd;
+      existingModel.totalTokens += bucketTokens;
+      existingModel.uncachedInputTokens += bucket.totals.uncachedInputTokens;
+      existingModel.cachedInputTokens += bucket.totals.cachedInputTokens;
+      existingModel.cacheCreationTokens += bucket.totals.cacheCreationTokens;
+      existingModel.outputTokens += bucket.totals.outputTokens;
+      existingModel.records += bucket.records;
+      if (existingModel.costSource === "unpriced" && bucket.costSource !== "unpriced") {
+        existingModel.costSource = bucket.costSource;
+      }
+    }
+
+    const dayRow = dayAcc.get(bucket.day) ?? {
+      totalTokens: 0,
+      costUsd: 0,
+      uncachedCostUsd: 0,
+      byFamily: { gemini: 0, gpt: 0, claude: 0, other: 0 },
+    };
+    dayRow.totalTokens += bucketTokens;
+    dayRow.costUsd += bucket.costUsd;
+    dayRow.uncachedCostUsd += bucketUncachedCost;
+    dayRow.byFamily[family] += bucket.costUsd;
+    dayAcc.set(bucket.day, dayRow);
+  }
+
+  const totalInputTokens = uncachedInputTokens + cachedInputTokens + cacheCreationTokens;
+  const totalTokens = totalInputTokens + outputTokens;
+  const uncachedCostUsd = costUsd + cacheSavingsUsd;
+
+  const families: AgySpendFamilySummary[] = (["gemini", "gpt", "claude", "other"] as const)
+    .flatMap((family) => {
+      const entry = familyAcc.get(family);
+      if (!entry || (entry.totalTokens === 0 && entry.costUsd === 0)) return [];
+      return [
+        {
+          family,
+          label: SPEND_FAMILY_LABELS[family],
+          costUsd: entry.costUsd,
+          uncachedCostUsd: entry.uncachedCostUsd,
+          totalTokens: entry.totalTokens,
+          blendedPerMillionUsd:
+            entry.totalTokens > 0 ? (entry.costUsd / entry.totalTokens) * 1_000_000 : 0,
+          sharePct: costUsd > 0 ? (entry.costUsd / costUsd) * 100 : 0,
+        },
+      ];
+    })
+    .toSorted((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
+
+  const models: AgySpendModelSummary[] = [...modelAcc.values()]
+    .map((entry) => ({
+      ...entry,
+      blendedPerMillionUsd:
+        entry.totalTokens > 0 ? (entry.costUsd / entry.totalTokens) * 1_000_000 : 0,
+    }))
+    .toSorted((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
+
+  const daily: AgySpendDaySummary[] = [...dayAcc.entries()]
+    .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([day, row]) => ({
+      day,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      uncachedCostUsd: row.uncachedCostUsd,
+      byFamily: row.byFamily,
+    }));
+
+  return {
+    windowDays,
+    sinceDay: summary.sinceDay,
+    untilDay: summary.untilDay,
+    timeZone: summary.timeZone,
+    updatedAtMs,
+    scanDurationMs: summary.scanDurationMs,
+    pricing: summary.pricing,
+    today: {
+      day: summary.untilDay,
+      costUsd: todayCostUsd,
+      uncachedCostUsd: todayUncachedCostUsd,
+      totalTokens: todayTotalTokens,
+    },
+    totals: {
+      costUsd,
+      uncachedCostUsd,
+      cacheSavingsUsd,
+      totalTokens,
+      uncachedInputTokens,
+      cachedInputTokens,
+      cacheCreationTokens,
+      outputTokens,
+      reasoningTokens,
+      blendedPerMillionUsd: totalTokens > 0 ? (costUsd / totalTokens) * 1_000_000 : 0,
+      cacheHitRate: totalInputTokens > 0 ? cachedInputTokens / totalInputTokens : 0,
+      records,
+      unpricedRecords,
+    },
+    families,
+    models,
+    daily,
+  };
+}
+
+const spendRoute = HttpRouter.add(
+  "GET",
+  "/api/agy/spend",
+  Effect.gen(function* () {
+    yield* authenticateAgyRoute(AuthDiagnosticsReadScope);
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const url = new URL(request.url, "http://localhost");
+    const daysParam = Number(url.searchParams.get("days") ?? "7");
+    const daysRaw = Number.isFinite(daysParam) && daysParam > 0 ? daysParam : 7;
+    const tzParam = url.searchParams.get("tz");
+    const forceRefresh =
+      url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+
+    const usageService = yield* UsageService.UsageService;
+    if (forceRefresh) {
+      yield* usageService.refreshRates.pipe(Effect.ignoreCause);
+    }
+
+    const nowMs = yield* Clock.currentTimeMillis;
+    const window = resolveSpendWindow(daysRaw, tzParam, nowMs);
+    const summary = yield* usageService.readSummary({
+      sinceDay: window.sinceDay,
+      untilDay: window.untilDay,
+      timeZone: window.timeZone,
+      resolution: "day",
+      awaitRefresh: true,
+      maxStaleMs: forceRefresh ? 0 : 10_000,
+    });
+
+    const updatedAtMs = yield* Clock.currentTimeMillis;
+    const payload = aggregateAgySpendSummary(summary, window.windowDays, updatedAtMs);
+    return yield* jsonOk(payload);
+  }).pipe(Effect.catch((error) => jsonError(error, 502))),
+);
+
 export const layer = Layer.mergeAll(
   statusRoute,
   limitsRoute,
+  spendRoute,
   switchRoute,
   drainRoute,
   warmupRoute,
@@ -1157,6 +1503,8 @@ export const layer = Layer.mergeAll(
   loginStatusRoute,
   cancelLoginRoute,
   importCodexRoute,
+  resetCodexCreditRoute,
+  threadAccountRoute,
   graphSubagentsRoute,
   ensureProviderRoute,
 );

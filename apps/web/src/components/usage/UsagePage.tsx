@@ -371,6 +371,37 @@ export function UsagePage() {
     if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
   }, [showingLimits, connectedLimitsEnvironments]);
 
+  const autoRefreshUsage = useEffectEvent(() => {
+    if (showingLimits || refreshingRef.current || document.visibilityState !== "visible") return;
+    const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
+    if (
+      nextWindow.sinceDay !== window.sinceDay ||
+      nextWindow.untilDay !== window.untilDay ||
+      nextWindow.sinceTime !== window.sinceTime ||
+      nextWindow.untilTime !== window.untilTime
+    ) {
+      setWindowSelection({ days: windowDays, window: nextWindow });
+    }
+    refreshingRef.current = true;
+    void refresh(nextWindow).finally(() => {
+      refreshingRef.current = false;
+    });
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps Usage page cost and token metrics auto-updating every 30s while visible
+  useEffect(() => {
+    if (showingLimits) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") autoRefreshUsage();
+    };
+    const timer = globalThis.window.setInterval(autoRefreshUsage, 30_000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      globalThis.window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [showingLimits]);
+
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
   const hours =
     shownWindow.sinceTime === undefined || shownWindow.untilTime === undefined

@@ -93,6 +93,7 @@ import type {
   ProviderApprovalOption,
   ProviderApprovalPushHooks,
   ProviderRequestKind,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   ProviderInstanceId,
@@ -125,6 +126,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
+import type { AgyCodexShadowHomeError } from "../../agy/threadAccounts.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
@@ -662,6 +664,8 @@ class CodexAppServerRetiredError extends Schema.TaggedError<CodexAppServerRetire
     return "Codex app-server was retired and accepts no new work.";
   }
 }
+
+const isCodexAppServerRetiredError = Schema.is(CodexAppServerRetiredError);
 
 function codexMcpAppResourceUri(item: CodexDynamicToolItem): string | undefined {
   if (item.type !== "mcpToolCall") return undefined;
@@ -2183,7 +2187,14 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
   hooks: Pick<
     CodexAdapterV2Options,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
+    | "onUsageLimits"
+    | "readCurrentAccountId"
+    | "onUsageLimitReached"
+    | "resolveRuntime"
+    | "resolveSessionRuntime"
+    | "compatibility"
+    | "models"
+    | "authReload"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2241,13 +2252,45 @@ export interface CodexAdapterV2Options {
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly clientFactory: CodexAppServerClientFactoryShape;
-  readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  readonly onUsageLimits?: (
+    update: Parameters<ManagedServerProvider["applyUsageLimits"]>[0],
+    meta?: { readonly sessionAccountId?: string | null },
+  ) => Effect.Effect<void>;
+  /** Reads the ChatGPT account_id currently on disk so a session knows which account it opened with. */
+  readonly readCurrentAccountId?: Effect.Effect<string | null>;
+  /** Called when a turn fails with usage_limit so an external account pool (e.g. AGY) can switch accounts. */
+  readonly onUsageLimitReached?: (input: {
+    readonly message: string;
+    readonly resetAt: string | null;
+    readonly sessionAccountId?: string | null;
+  }) => Effect.Effect<
+    | {
+        readonly switched: boolean;
+        readonly previousProfile?: string | null;
+        readonly nextProfile?: string | null;
+        readonly nextEmail?: string | null;
+      }
+    | undefined
+  >;
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
+  /** Optional per-session runtime override (used by AGY per-chat pinned Codex accounts). */
+  readonly resolveSessionRuntime?: (providerSessionId: ProviderSessionId) => Effect.Effect<
+    | {
+        readonly config: CodexSettings;
+        readonly environment: NodeJS.ProcessEnv;
+        readonly pinnedProfile?: string;
+      }
+    | undefined,
+    ProviderSetupError | AgyCodexShadowHomeError,
+    Scope.Scope
+  >;
   readonly compatibility?: (
     version: string,
   ) => Effect.Effect<ServerProviderCompatibilityAdvisory | undefined>;
+  /** Fires when auth.json changes so idle app-servers recycle onto the new account. */
+  readonly authReload?: Stream.Stream<void>;
   readonly digest: Digest.Digest["Service"];
   readonly fileSystem: FileSystem.FileSystem;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
@@ -2299,10 +2342,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     openSession: Effect.fn("CodexAdapterV2.openSession")(
       function* (input) {
         const scope = yield* Scope.Scope;
-        const resolvedRuntime =
-          adapterOptions.resolveRuntime === undefined
+        const sessionRuntime =
+          adapterOptions.resolveSessionRuntime === undefined
             ? undefined
-            : yield* adapterOptions.resolveRuntime.pipe(
+            : yield* adapterOptions.resolveSessionRuntime(input.providerSessionId).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterOpenSessionError({
@@ -2312,6 +2355,26 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        const isPinnedSession = sessionRuntime?.pinnedProfile !== undefined;
+        const resolvedRuntime =
+          sessionRuntime !== undefined
+            ? sessionRuntime
+            : adapterOptions.resolveRuntime === undefined
+              ? undefined
+              : yield* adapterOptions.resolveRuntime.pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterOpenSessionError({
+                        driver: CODEX_PROVIDER,
+                        providerSessionId: input.providerSessionId,
+                        cause,
+                      }),
+                  ),
+                );
+        const sessionAccountId =
+          isPinnedSession || adapterOptions.readCurrentAccountId === undefined
+            ? null
+            : yield* adapterOptions.readCurrentAccountId.pipe(Effect.orElseSucceed(() => null));
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
@@ -2364,7 +2427,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         );
         const events = yield* Queue.unbounded<
           ProviderAdapter.ProviderAdapterV2Event,
-          ProviderAdapter.ProviderAdapterEventStreamError
+          ProviderAdapter.ProviderAdapterEventStreamError | Cause.Done
         >();
         const initialized = yield* Ref.make(false);
         // After a timeout the session is retiring; waiters must not re-send to the hung app-server.
@@ -2454,9 +2517,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }),
             );
           });
-        const rejectIfRetired = Effect.suspend(() =>
-          retired ? Effect.fail(new CodexAppServerRetiredError()) : Effect.void,
-        );
         yield* client.awaitTermination.pipe(Effect.catch(retireAppServer), Effect.forkScoped);
         // The outcome of an unanswered request is unknown, so it fails rather than retries.
         const withAppServerDeadline =
@@ -2790,6 +2850,59 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             providerSession: withStartupPhase({ ...session, updatedAt: yield* DateTime.now }),
           });
         });
+        let authReloadPending = false;
+        let pendingFailovers = 0;
+        const stopForAuthReload = Effect.gen(function* () {
+          if (retired) return;
+          if ((yield* Ref.get(activeTurns)).size > 0 || pendingFailovers > 0) {
+            authReloadPending = true;
+            return;
+          }
+          retired = true;
+          authReloadPending = false;
+          const stoppedAt = yield* DateTime.now;
+          yield* emitProviderEvent({
+            type: "provider_session.updated",
+            driver: CODEX_PROVIDER,
+            providerSession: withStartupPhase({
+              ...session,
+              status: "stopped",
+              updatedAt: stoppedAt,
+            }),
+          });
+          yield* Queue.end(events);
+        });
+        const rejectIfRetired = Effect.gen(function* () {
+          if (authReloadPending) {
+            yield* stopForAuthReload;
+          }
+          if (retired) {
+            return yield* new CodexAppServerRetiredError();
+          }
+        });
+        if (!isPinnedSession && adapterOptions.authReload !== undefined) {
+          yield* adapterOptions.authReload.pipe(
+            Stream.runForEach(() =>
+              Effect.gen(function* () {
+                if (
+                  sessionAccountId !== null &&
+                  adapterOptions.readCurrentAccountId !== undefined
+                ) {
+                  const diskAccountId = yield* adapterOptions.readCurrentAccountId.pipe(
+                    Effect.orElseSucceed(() => null),
+                  );
+                  // Ignore late reload signals when this session is already running on the current disk account.
+                  if (diskAccountId !== null && diskAccountId === sessionAccountId) {
+                    return;
+                  }
+                }
+                yield* stopForAuthReload;
+              }),
+            ),
+            Effect.ignoreCause({ log: true }),
+            Effect.forkScoped,
+          );
+        }
         const reportingResume = <A, E, R>(threadId: ThreadId, resume: Effect.Effect<A, E, R>) =>
           Effect.sync(() => {
             resumingThreads.add(threadId);
@@ -5650,9 +5763,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               });
             }
             const update = codexRateLimitsToUpdate(payload.rateLimits, previous);
-            if (update && adapterOptions.onUsageLimits) {
+            if (
+              !isPinnedSession &&
+              !retired &&
+              !authReloadPending &&
+              update &&
+              adapterOptions.onUsageLimits
+            ) {
               const checkedAt = DateTime.formatIso(yield* DateTime.now);
-              yield* adapterOptions.onUsageLimits({ ...update, checkedAt });
+              yield* adapterOptions.onUsageLimits({ ...update, checkedAt }, { sessionAccountId });
             }
           }).pipe(Effect.orDie),
         );
@@ -7314,7 +7433,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             // The account read only reports the ordinary allowance, never a sharing cap's reset.
             !classifyCodexManagedError(event.failure.code)?.usageLimit &&
             codexUsageLimitResetAt(yield* Ref.get(rateLimitSnapshot)) === null;
-          if (!awaitsReset) yield* publishRootTerminal(context, event);
+          const attemptsFailover =
+            !isPinnedSession &&
+            event.status === "failed" &&
+            event.failure.class === "usage_limit" &&
+            adapterOptions.onUsageLimitReached !== undefined;
+          if (!awaitsReset && !attemptsFailover) yield* publishRootTerminal(context, event);
           const continued = continuedRuns.get(context.providerTurnId) ?? [context];
           if (event.status !== "completed") {
             yield* Ref.update(
@@ -7332,8 +7456,58 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (nativeThreadId != null && rootProviderThread !== undefined) {
             rootProviderThreads.set(nativeThreadId, { ...rootProviderThread, status: "idle" });
           }
-          // Notification handlers block response routing, so the read and terminal get a fiber.
-          if (awaitsReset) {
+          // Notification handlers block response routing, so the read, failover, and terminal get a fiber.
+          if (attemptsFailover && event.status === "failed") {
+            const onUsageLimitReached = adapterOptions.onUsageLimitReached!;
+            pendingFailovers += 1;
+            yield* Effect.gen(function* () {
+              if (awaitsReset) {
+                yield* readUsageLimitReset;
+              }
+              const exhaustedResetAt =
+                event.failure.resetAt ??
+                failureResetAt(event.failure, yield* Ref.get(rateLimitSnapshot));
+              const failover = yield* onUsageLimitReached({
+                message: event.failure.message,
+                resetAt: exhaustedResetAt,
+                sessionAccountId,
+              }).pipe(Effect.catchCause(() => Effect.undefined));
+              yield* turnTerminalizationPermit.withPermits(1)(
+                Effect.gen(function* () {
+                  let finalEvent: CodexRootTerminalEvent = event;
+                  if (failover?.switched) {
+                    authReloadPending = true;
+                    const switchedLabel = failover.nextProfile
+                      ? failover.nextEmail
+                        ? `${failover.nextProfile} (${failover.nextEmail})`
+                        : failover.nextProfile
+                      : "the next account";
+                    const resumeAt = DateTime.formatIso(
+                      DateTime.add(yield* DateTime.now, { seconds: 2 }),
+                    );
+                    finalEvent = {
+                      ...event,
+                      failure: {
+                        ...event.failure,
+                        code: "agy_account_switched",
+                        message: `Usage limit reached. Switched to ${switchedLabel}. Resuming automatically…`,
+                        resetAt: resumeAt,
+                      },
+                    };
+                  }
+                  yield* publishRootTerminal(context, finalEvent);
+                }),
+              );
+            }).pipe(
+              Effect.ensuring(
+                Effect.suspend(() => {
+                  pendingFailovers = Math.max(0, pendingFailovers - 1);
+                  return authReloadPending ? stopForAuthReload : Effect.void;
+                }),
+              ),
+              Effect.forkIn(scope, { startImmediately: true }),
+            );
+          } else if (awaitsReset) {
             yield* readUsageLimitReset.pipe(
               Effect.andThen(
                 turnTerminalizationPermit.withPermits(1)(publishRootTerminal(context, event)),
@@ -7912,6 +8086,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 yield* Deferred.succeed(input.context.capacityRetryPending, undefined);
               }
               yield* flushReadyRootTerminals();
+              if (authReloadPending) {
+                yield* stopForAuthReload;
+              }
               if (!retainSettledContext && !interruptInProgress) {
                 yield* Ref.update(runningCommandItemsByTurn, (current) => {
                   if (!current.has(input.nativeTurnId)) {
@@ -8842,7 +9019,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           get providerSession() {
             return withStartupPhase(session);
           },
-          events: Stream.fromEffectRepeat(Queue.take(events)),
+          events: Stream.fromQueue(events),
           canReuseContextUsage: canReuseCodexContextUsage,
           normalizeThreadLoadModelSelection: normalizeCodexThreadLoadModelSelection,
           // Exec sessions, background terminals and subagents all live in the app-server process.
@@ -9137,6 +9314,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     threadId: turnInput.threadId,
                     providerThreadId: turnInput.providerThread.id,
                     runId: turnInput.runId,
+                    ...(isCodexAppServerRetiredError(cause) ? { refusedBeforePrompt: true } : {}),
                     cause,
                   }),
               ),
